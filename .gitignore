@@ -18,3 +18,5 @@ build/
 dist/
 .env
 *.log
+node_modules/
+remote_browser/static/vectors.json

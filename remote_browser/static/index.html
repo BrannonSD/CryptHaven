@@ -1,0 +1,6 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><title>CryptHaven Remote</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head>
+<body><header><strong>CryptHaven</strong><span>Remote · Read only</span><button id="lock" hidden>Lock</button></header>
+<main><section id="unlock"><h1>Your private vault</h1><p>Your password and decrypted media stay in this browser.</p><form id="form"><label for="password">Vault 01 password</label><input id="password" type="password" autocomplete="off" required><button id="submit">Unlock in browser</button></form><p id="status" role="status"></p></section>
+<section id="gallery" hidden><nav><label>Folder <select id="folders"></select></label><input id="search" type="search" placeholder="Search this folder" autocomplete="off"></nav><p id="count"></p><div id="grid"></div></section></main>
+<dialog id="viewer"><div class="controls"><button id="prev">Previous</button><button id="next">Next</button><button id="close">Close</button></div><p id="media-status" role="status"></p><div id="media"></div><p id="caption"></p></dialog></body></html>
