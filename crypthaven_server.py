@@ -36,8 +36,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from argon2.low_level import hash_secret_raw, Type as Argon2Type
 
 pillow_heif.register_heif_opener()
-if sys.stdout is not None and hasattr(sys.stdout, 'reconfigure'):
-    sys.stdout.reconfigure(encoding='utf-8')
+# Line-buffered, so redirected output (remote_vault.ps1's logs, a Linux service
+# journal) is complete even after a forced stop. Frozen builds ignore PYTHONUNBUFFERED.
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, 'reconfigure'):
+        _stream.reconfigure(encoding='utf-8', line_buffering=True)
 
 # ---------------------------------------------------------------------------
 #  CryptHaven — Encrypted Media Vault Server
@@ -45,12 +48,14 @@ if sys.stdout is not None and hasattr(sys.stdout, 'reconfigure'):
 # ---------------------------------------------------------------------------
 
 # ── Configuration ──────────────────────────────────────────────────────────
-VERSION = "v0.3.3-alpha"
+VERSION = "v0.3.4-alpha"
 PORT = int(os.environ.get('CRYPTHAVEN_PORT', 8080))
 HTTPS_PORT = int(os.environ.get('CRYPTHAVEN_HTTPS_PORT', 8443))
 ALLOW_DOWNLOADS = os.environ.get('CRYPTHAVEN_ALLOW_DOWNLOADS', 'false').lower() == 'true'
 ENABLE_REMOTE_SHUTDOWN = os.environ.get('CRYPTHAVEN_ENABLE_SHUTDOWN', 'false').lower() == 'true'
 MAX_UPLOAD_BYTES = int(os.environ.get('CRYPTHAVEN_MAX_UPLOAD_MB', 128)) * 1024 * 1024
+# Optional loopback-only port for a tunnel connector (cloudflared). Off by default.
+TUNNEL_PORT = int(os.environ.get('CRYPTHAVEN_TUNNEL_PORT', 0) or 0)
 MAX_REQUEST_METADATA_BYTES = 1024 * 1024
 MAX_LOGIN_BODY_BYTES = 16 * 1024
 MIN_PASSWORD_LENGTH = 12
@@ -2875,7 +2880,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.inject_security_headers()
         self.send_header('Content-Length', '0')
-        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Cache-Control', 'no-store, no-transform')
         self.end_headers()
 
     def send_redirect(self, location: str, status: int = 302):
@@ -2883,7 +2888,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
         self.inject_security_headers()
         self.send_header('Location', location)
         self.send_header('Content-Length', '0')
-        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Cache-Control', 'no-store, no-transform')
         self.end_headers()
 
     def send_page(self, path: str):
@@ -2892,7 +2897,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
         self.inject_security_headers()
         self.send_header('Content-Type', 'text/html; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Cache-Control', 'no-store, no-transform')
         self.end_headers()
         self.wfile.write(body)
 
@@ -2910,7 +2915,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
         self.inject_security_headers()
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Cache-Control', 'no-cache, no-transform')
         self.send_header('ETag', etag)
         self.end_headers()
         self.wfile.write(body)
@@ -2964,6 +2969,10 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
             return ipaddress.ip_address(self.client_address[0]).is_loopback
         except ValueError:
             return False
+
+    def client_ip(self) -> str:
+        """The address used for rate limiting."""
+        return self.client_address[0]
 
     def check_rate_limit(self, client_ip):
         now = time.time()
@@ -3056,7 +3065,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
         self.inject_security_headers()
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Cache-Control', 'no-store, no-transform')
         self.end_headers()
         self.wfile.write(body)
 
@@ -3066,7 +3075,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', mime)
         self.send_header('Content-Length', str(len(data)))
         self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('Cache-Control', 'private, no-store')
+        self.send_header('Cache-Control', 'private, no-store, no-transform')
         self.send_header('Content-Disposition', 'inline')
         for name, value in (extra_headers or {}).items():
             self.send_header(name, value)
@@ -3130,7 +3139,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
         }
 
     def _do_POST(self):
-        client_ip = self.client_address[0]
+        client_ip = self.client_ip()
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
@@ -3200,7 +3209,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
             self.send_header('Set-Cookie', f'csrf_token={csrf_token}; Path=/; Max-Age={SESSION_ABSOLUTE_TIMEOUT_SECONDS}; Secure; SameSite=Strict')
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Cache-Control', 'no-store, no-transform')
             self.end_headers()
             self.wfile.write(body)
             return
@@ -3222,7 +3231,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
             self.send_header('Set-Cookie', 'csrf_token=; Path=/; Max-Age=0; Secure; SameSite=Strict')
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Cache-Control', 'no-store, no-transform')
             self.end_headers()
             self.wfile.write(body)
             return
@@ -3485,6 +3494,44 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
             return
 
         self.send_status(404)
+
+
+class TunnelVaultHandler(VaultGalleryHandler):
+    """The listener a local tunnel connector (cloudflared) forwards to.
+
+    It binds to 127.0.0.1 only, but every request on it comes from the internet
+    through the tunnel, so it is never treated as "this computer": first-run
+    setup stays possible only on the PC itself.
+    """
+
+    def client_is_loopback(self) -> bool:
+        return False
+
+    def client_ip(self) -> str:
+        # cloudflared adds the visitor's address; only local processes can reach this port.
+        forwarded = (self.headers.get('CF-Connecting-IP') or '').strip()
+        try:
+            return str(ipaddress.ip_address(forwarded))
+        except ValueError:
+            return 'tunnel'
+
+    def address_string(self):
+        return f"{self.client_ip()} (tunnel)"
+
+    def connection_tls_summary(self) -> dict:
+        summary = super().connection_tls_summary()
+        origin = {key: summary[key] for key in ('tls_version', 'cipher', 'key_exchange_group', 'server_signature')}
+        summary.update({
+            # The browser's TLS ends at Cloudflare's edge. The page reads that
+            # leg from Cloudflare's /cdn-cgi/trace; this is the tunnel's leg to this PC.
+            'via': 'cloudflare-tunnel',
+            'origin_leg': origin,
+            'tls_version': None, 'cipher': None, 'key_exchange_group': None,
+            'hybrid_post_quantum_key_exchange': False, 'server_signature': None,
+            'post_quantum_authentication': False,
+            'certificate': "Cloudflare edge certificate (the browser's TLS ends at Cloudflare)",
+        })
+        return summary
 
 
 BRAND_STOPS = ((0.0, (94, 208, 250)), (0.42, (29, 143, 230)), (0.78, (59, 91, 219)), (1.0, (76, 63, 209)))
@@ -3776,6 +3823,13 @@ def bind_https_server(start_port):
                     servers.append(server)
                 except OSError as exc:
                     print(f"HTTPS LAN Listener Notice for {address}:{p}: {exc}")
+            if TUNNEL_PORT:
+                try:
+                    tunnel = ThreadedHTTPServer(('127.0.0.1', TUNNEL_PORT), TunnelVaultHandler)
+                    tunnel.tls_context = ctx
+                    servers.append(tunnel)
+                except OSError as exc:
+                    print(f"Tunnel listener notice for 127.0.0.1:{TUNNEL_PORT}: {exc}")
             break
         except (OSError, ssl.SSLError):
             for server in servers:
@@ -3984,6 +4038,8 @@ def run_vault_cycle(selected_vault_dir=None):
     else:
         print("  LAN Access:   No RFC1918 network interface detected")
     print(f"  Local Access: https://127.0.0.1:{HTTPS_PORT}")
+    if TUNNEL_PORT:
+        print(f"  Tunnel:       https://127.0.0.1:{TUNNEL_PORT} (for a tunnel connector only; treated as remote)")
     print(f"  TLS Policy:   {tls_policy_summary()}")
     print(f"  Certificate:  {TLS_POLICY_STATUS.get('certificate')}")
     print(f"  Vault Directory: {VAULT_FOLDER}")
@@ -4089,6 +4145,9 @@ if __name__ == '__main__':
              f"{TLS_MODE_STRICT}: require {TLS_HYBRID_GROUP}. {TLS_MODE_COMPAT}: also allow TLS 1.2 legacy clients."
     )
     parser.add_argument("--no-browser", action="store_true", help="Do not open the default browser after start")
+    parser.add_argument("--tunnel-port", type=int, default=None,
+                        help="Also listen on 127.0.0.1:<port> for a tunnel connector such as cloudflared "
+                             "(requests there are never treated as this computer); also CRYPTHAVEN_TUNNEL_PORT")
     parser.add_argument("--loopback-only", action="store_true",
                         help="Listen on 127.0.0.1 only (no LAN listeners), e.g. for local testing")
     parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
@@ -4106,6 +4165,8 @@ if __name__ == '__main__':
 
     if args.no_browser:
         AUTO_OPEN_BROWSER = False
+    if args.tunnel_port is not None:
+        TUNNEL_PORT = args.tunnel_port
     if args.loopback_only:
         LAN_IPS = []
         LOCAL_IP = '127.0.0.1'

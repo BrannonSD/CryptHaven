@@ -500,6 +500,11 @@ def run(browser_name, base, password, out, mutations):
             device.pop("default_browser_type", None)
             context = browser.new_context(**device, ignore_https_errors=True, color_scheme="dark")
             mobile = True
+        # Remote runs (e.g. through Cloudflare Access with a service token):
+        # CRYPTHAVEN_E2E_HEADERS='{"CF-Access-Client-Id": "...", ...}'
+        extra_headers = os.environ.get("CRYPTHAVEN_E2E_HEADERS")
+        if extra_headers:
+            context.set_extra_http_headers(json.loads(extra_headers))
         page = context.new_page()
         s = Session(page, browser_name, out, password)
         started = time.time()

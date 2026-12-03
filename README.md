@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BrannonSD/CryptHaven/releases"><img alt="Version" src="https://img.shields.io/badge/version-v0.3.3--alpha-2f81f7?style=flat-square"></a>
+  <a href="https://github.com/BrannonSD/CryptHaven/releases"><img alt="Version" src="https://img.shields.io/badge/version-v0.3.4--alpha-2f81f7?style=flat-square"></a>
   <img alt="Windows" src="https://img.shields.io/badge/host-Windows%2010%2F11-0078d4?style=flat-square">
   <img alt="Zero-knowledge" src="https://img.shields.io/badge/server-zero--knowledge-16a34a?style=flat-square">
   <img alt="AES-256-GCM" src="https://img.shields.io/badge/at%20rest-AES--256--GCM-16a34a?style=flat-square">
@@ -133,7 +133,7 @@ See [SECURITY.md](SECURITY.md) and [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_S
 
 ### Windows app
 
-1. Download `CryptHaven-v0.3.3-alpha.exe` from [Releases](https://github.com/BrannonSD/CryptHaven/releases) once it is published. You can also build it yourself, as described below.
+1. Download `CryptHaven-v0.3.4-alpha.exe` from [Releases](https://github.com/BrannonSD/CryptHaven/releases). You can also build it yourself, as described below.
 2. Run it. In the launcher, pick **New vault…** and choose an empty folder, or **Open folder…** for an existing vault. Recent vaults are listed with their status. Files already in a folder are never encrypted or imported; add photos by uploading them in the gallery.
 3. Your browser opens `https://127.0.0.1:8443`. Accept the self-signed certificate warning, or install and trust the certificate first.
 4. Choose a strong password. **It cannot be recovered.** CryptHaven has no reset mechanism by design.
@@ -186,6 +186,7 @@ Keep an independent backup before any migration.
 | `--headless` | No launcher window. |
 | `--no-browser` | Don't open a browser on start. |
 | `--loopback-only` | Listen on `127.0.0.1` only, with no LAN listeners. |
+| `--tunnel-port <port>` / `CRYPTHAVEN_TUNNEL_PORT` | Add a listener on `127.0.0.1:<port>` for a Cloudflare Tunnel connector. Off by default. See [docs/REMOTE_ACCESS.md](docs/REMOTE_ACCESS.md). |
 | `--tls-mode hybrid\|strict\|compat` / `CRYPTHAVEN_TLS_MODE` | Key-exchange policy (default `hybrid`). See [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md). |
 | `CRYPTHAVEN_PORT`, `CRYPTHAVEN_HTTPS_PORT` | Ports (defaults `8080` for the redirect, `8443` for HTTPS). |
 | `CRYPTHAVEN_ALLOW_DOWNLOADS=true` | Show download controls by default. This is a convenience switch, not a protection. |
@@ -195,6 +196,10 @@ Keep an independent backup before any migration.
 | `CRYPTHAVEN_TLS_DIR` | Use a different folder for the TLS certificate store. |
 
 CryptHaven is built for a trusted home network. Do not expose it directly to the internet.
+
+### Away from home
+
+To open a vault from another network, put Cloudflare Tunnel and Cloudflare Access in front of it. Nothing is opened on your router, and only people Access lets in ever reach the PC. On Windows, `tools/remote_vault.ps1` sets this up once. After that, one double-click starts it; the script checks that the Access login is in front, and stops everything if it isn't. See [docs/REMOTE_ACCESS.md](docs/REMOTE_ACCESS.md).
 
 ## Building and testing
 

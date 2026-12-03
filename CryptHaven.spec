@@ -22,7 +22,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='CryptHaven-v0.3.3-alpha',
+    name='CryptHaven-v0.3.4-alpha',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

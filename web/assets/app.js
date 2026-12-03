@@ -153,6 +153,20 @@
     location.replace(`/?reason=${reason}`);
   }
 
+  // Behind a Cloudflare Tunnel the browser's TLS ends at Cloudflare's edge, so
+  // what matters for this browser is that leg: Cloudflare's /cdn-cgi/trace
+  // (same origin) reports what it negotiated.
+  async function connectionInfo() {
+    const t = await req('/api/tls_status');
+    if (t.via !== 'cloudflare-tunnel') return t;
+    try {
+      const r = await fetch('/cdn-cgi/trace', { cache: 'no-store', credentials: 'same-origin' });
+      const kv = Object.fromEntries((await r.text()).split(/\r?\n/).filter((l) => l.includes('=')).map((l) => [l.slice(0, l.indexOf('=')), l.slice(l.indexOf('=') + 1)]));
+      return { ...t, tls_version: kv.tls || null, key_exchange_group: kv.kex || null,
+        hybrid_post_quantum_key_exchange: /MLKEM/i.test(kv.kex || ''), server_signature: 'Cloudflare edge', edge: kv.colo || true };
+    } catch (e) { return t; }
+  }
+
   async function req(path, { method = 'GET', json, body, headers = {}, raw = false, signal, allow401 = false } = {}) {
     const h2 = { Accept: raw ? 'application/octet-stream' : 'application/json', ...headers };
     let payload = body;
@@ -1175,19 +1189,24 @@
 
   // ── Item actions ───────────────────────────────────────────────────────
   async function toggleStar(f) {
+    // Optimistic: the star flips at once and the encrypted index catches up in
+    // the background (a whole-index upload can take seconds on a remote phone).
+    // The intended value is applied, so a retry after a conflict stays correct.
+    const want = !f.starred;
+    const show = (value) => { f.starred = value; updateTile(f); viewer.refreshChrome(); };
+    show(want);
     try {
-      const starred = await commitIndex((ix) => {
+      await commitIndex((ix) => {
         const item = ix.find((i) => i.enc_id === f.enc_id);
         if (!item) throw new Error('This item no longer exists');
-        item.starred = !item.starred;
-        return item.starred;
+        item.starred = want;
       });
-      f.starred = starred;
-      updateTile(f);
-      viewer.refreshChrome();
       renderSidebar();
-      if (S.view === '__FAVORITES__' && !starred) refreshView();
-    } catch (e) { fail(e); }
+      if (S.view === '__FAVORITES__' && !want) refreshView();
+    } catch (e) {
+      show(!want);
+      fail(e);
+    }
   }
 
   async function bulkStar() {
@@ -2279,8 +2298,12 @@
     const connCard = h('div', { class: 'card' }, h('h4', { text: 'This connection' }), h('div', { class: 'spinner' }));
     pane.append(connCard);
     try {
-      const t = await req('/api/tls_status');
-      connCard.replaceChildren(h('h4', { text: 'This connection' }), h('dl', { class: 'kv' },
+      const t = await connectionInfo();
+      const tunnel = t.via === 'cloudflare-tunnel';
+      const leg = t.origin_leg || {};
+      connCard.replaceChildren(h('h4', { text: tunnel ? 'This connection (via Cloudflare Tunnel)' : 'This connection' }),
+        ...(tunnel ? [h('p', { class: 'muted', text: 'Your browser’s encrypted connection ends at Cloudflare, which forwards it to this PC through an encrypted tunnel. Cloudflare sees only ciphertext and the sign-in token; decryption still happens only in this browser.' })] : []),
+        h('dl', { class: 'kv' },
         h('dt', { text: 'Protocol' }), h('dd', { text: `${t.tls_version || '?'} · ${t.cipher || ''}` }),
         h('dt', { text: 'Key exchange' }), h('dd', {}, `${t.key_exchange_group || 'unknown'} `, t.hybrid_post_quantum_key_exchange ? h('span', { class: 'badge ok', text: 'Post-quantum hybrid' }) : h('span', { class: 'badge warn', text: 'Classical' })),
         h('dt', { text: 'Server identity' }), h('dd', {}, `${t.server_signature || 'unknown'} `,
@@ -2289,6 +2312,7 @@
         ...(t.server_offers_post_quantum_certificate && !t.post_quantum_authentication
           ? [h('dt', { text: '' }), h('dd', { class: 'muted', text: 'CryptHaven also offers an ML-DSA-65 (post-quantum) certificate. This browser didn’t ask for one, so it was given the classical certificate.' })]
           : []),
+        ...(tunnel ? [h('dt', { text: 'Tunnel to this PC' }), h('dd', { text: `${leg.tls_version || '?'} · ${leg.key_exchange_group || '?'} · ${leg.server_signature || '?'}` })] : []),
         h('dt', { text: 'Server policy' }), h('dd', { text: t.server_policy || '' })));
     } catch (e) { connCard.remove(); }
   }
@@ -2726,11 +2750,12 @@
       const badge = $('#conn-badge');
       const text = $('#conn-text');
       try {
-        const tls = await req('/api/tls_status');
+        const tls = await connectionInfo();
         const version = (tls.tls_version || '').replace('TLSv', 'TLS ');
+        const where = tls.via === 'cloudflare-tunnel' ? ' (via Cloudflare)' : '';
         if (tls.hybrid_post_quantum_key_exchange) {
           badge.classList.add('pq');
-          text.textContent = `${version} · Post-quantum hybrid`;
+          text.textContent = `${version} · Post-quantum hybrid${where}`;
           badge.title = `Key exchange: ${tls.key_exchange_group}. Server identity: ${tls.certificate || 'classical certificate'}.`;
         } else {
           badge.classList.add('classic');
