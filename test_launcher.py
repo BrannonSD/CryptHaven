@@ -149,7 +149,8 @@ class StatusWindowTests(unittest.TestCase):
 class OptionsAndTrayTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.env = mock.patch.dict(os.environ, {"APPDATA": self.temp.name})
+        # APPDATA on Windows, XDG_CONFIG_HOME on Linux: never the real user config.
+        self.env = mock.patch.dict(os.environ, {"APPDATA": self.temp.name, "XDG_CONFIG_HOME": self.temp.name})
         self.env.start()
 
     def tearDown(self):

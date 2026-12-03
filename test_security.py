@@ -184,7 +184,7 @@ class VaultHistoryTests(unittest.TestCase):
             real_vault = os.path.join(appdata, "Real Vault")
             os.makedirs(real_vault)
             stale_vault = os.path.join(appdata, "Local", "Temp", "_MEI123456", "vault")
-            with mock.patch.dict(os.environ, {"APPDATA": appdata}, clear=False):
+            with mock.patch.dict(os.environ, {"APPDATA": appdata, "XDG_CONFIG_HOME": appdata}, clear=False):
                 config_path = cs.get_config_path()
                 with open(config_path, "w", encoding="utf-8") as config_file:
                     json.dump({"recent_vaults": [stale_vault, real_vault, real_vault]}, config_file)

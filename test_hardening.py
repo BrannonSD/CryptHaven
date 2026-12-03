@@ -2,6 +2,8 @@
 
 import json
 import os
+import sys
+import stat
 import secrets
 import shutil
 import socket
@@ -273,7 +275,14 @@ class TLSKeyStoreTests(VaultCase):
         with self.assertRaises(TypeError):
             cs.serialization.load_pem_private_key(key_pem, password=None)
         with open(cs.KEY_SECRET_PATH, "rb") as handle:
-            self.assertNotEqual(handle.read(), cs.tls_key_passphrase())
+            stored = handle.read()
+        if sys.platform == "win32":
+            # DPAPI: the stored passphrase is bound to this Windows user.
+            self.assertNotEqual(stored, cs.tls_key_passphrase())
+        else:
+            # No DPAPI on Linux: like SSH host keys, the passphrase file is owner-only.
+            self.assertEqual(stat.S_IMODE(os.stat(cs.KEY_SECRET_PATH).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(cs.KEY_PATH).st_mode) & 0o077, 0)
 
     def test_legacy_vault_certificate_is_imported_then_removed(self):
         key_pem, cert_pem = cs.build_self_signed_certificate_pair("127.0.0.1", [])

@@ -369,7 +369,8 @@ def get_config_path() -> str:
     if sys.platform == "win32":
         base_dir = os.environ.get("APPDATA", os.path.expanduser("~"))
     else:
-        base_dir = os.path.expanduser("~/.config")
+        # XDG Base Directory spec; ~/.config when unset.
+        base_dir = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     config_dir = os.path.join(base_dir, "CryptHaven")
     os.makedirs(config_dir, exist_ok=True)
     return os.path.join(config_dir, "config.json")
