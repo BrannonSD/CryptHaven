@@ -1189,19 +1189,24 @@
 
   // ── Item actions ───────────────────────────────────────────────────────
   async function toggleStar(f) {
+    // Optimistic: the star flips at once and the encrypted index catches up in
+    // the background (a whole-index upload can take seconds on a remote phone).
+    // The intended value is applied, so a retry after a conflict stays correct.
+    const want = !f.starred;
+    const show = (value) => { f.starred = value; updateTile(f); viewer.refreshChrome(); };
+    show(want);
     try {
-      const starred = await commitIndex((ix) => {
+      await commitIndex((ix) => {
         const item = ix.find((i) => i.enc_id === f.enc_id);
         if (!item) throw new Error('This item no longer exists');
-        item.starred = !item.starred;
-        return item.starred;
+        item.starred = want;
       });
-      f.starred = starred;
-      updateTile(f);
-      viewer.refreshChrome();
       renderSidebar();
-      if (S.view === '__FAVORITES__' && !starred) refreshView();
-    } catch (e) { fail(e); }
+      if (S.view === '__FAVORITES__' && !want) refreshView();
+    } catch (e) {
+      show(!want);
+      fail(e);
+    }
   }
 
   async function bulkStar() {

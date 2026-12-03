@@ -20,3 +20,6 @@ dist/
 .env
 *.log
 .toolchain/
+
+# Cloudflare CLI local cache (account details); never commit
+.cloudflare/
