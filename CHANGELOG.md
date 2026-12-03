@@ -2,6 +2,63 @@
 
 ## v0.3.3-alpha - 2026-12-03 (release candidate)
 
+### Zero-knowledge gallery
+
+- All vault cryptography now runs in the browser. The server never receives the password, never holds the KEK or DEK, and never decrypts media or the index. It stores and serves ciphertext only. See `docs/ZERO_KNOWLEDGE.md`.
+- **Sign-in.** The browser derives Argon2id (hash-wasm 4.12.0 in a Web Worker) and sends only a one-way token. The server compares its hash with the new `vault_auth.json`.
+- **Uploads.** Uploads, thumbnails, the integrity scan, duplicate finding, ZIP downloads, password change, v1/v2 → v3 migration and data-key rotation all run in the browser. Migration and rotation commit through a journaled server-side swap with rollback.
+- **Index changes.** These use optimistic concurrency (ETag / `If-Match`), so several devices can edit at once without losing changes.
+- **Locking.** Lock now signs out every device. Closing the tab or 15 minutes of inactivity drops the browser's keys.
+- **Static guard.** A test fails if the request handler can reach any decryption or key function.
+
+### Gallery redesign
+
+- **Overall.** A new single-page gallery with a new brand mark, light and dark themes, a timeline grid with month headers, adjustable tile size, filters and search, a folder tree with subfolder chips, bulk selection, drag-and-drop uploads with per-file progress, and a redesigned settings dialog.
+- **Viewer.** Swipe, pinch and wheel zoom, double-tap zoom, swipe down to close, a details panel and keyboard shortcuts.
+- **Phone.** Phone-first layout: drawer sidebar, safe areas, long-press selection, and an installable home-screen app.
+
+### Live Photos and video
+
+- **Pairing.** Uploading an iPhone Live Photo as its still and `.MOV` (same name) pairs them into one Live Photo.
+  - The clip is stored as a companion item linked by `live_video_id` / `live_parent`.
+  - Older CryptHaven versions show the pair as a normal photo plus a normal video, so a downgrade never orphans the clip.
+- **Playback.** Live Photos play once on open, play with sound while pressed, and replay from the `LIVE` badge. Downloading one gives both files.
+- **HEIC.** HEIC Live Photos show their preview frame outside Safari.
+- **Video player.** A new player with a seek bar (drag, keyboard, buffered range), volume, speed, loop, picture-in-picture, full screen, double-tap ±10 s seeking, a remembered position and clear errors for codecs a browser can't play.
+
+### Desktop app
+
+- **Vault picker.** Redesigned:
+  - High-DPI aware, matching the Windows light or dark theme.
+  - Vault cards with status (ready, older format, not found, not a vault yet), keyboard navigation and an empty state.
+  - Proper switches; the options are remembered.
+- **"New vault…".** It warns that files already in a folder are never encrypted or imported. The old "Create / Transform" wording implied they were.
+- **"CryptHaven is running" window.** It shows the gallery link, the phone link with a Copy button and the connection's security. Closing it keeps CryptHaven running in the tray.
+- **Tray menu.** Plain labels. Double-click opens the gallery, and there are "Copy phone link" and "Show CryptHaven" entries. A Google Drive backup now reports its result as a notification instead of only printing to a console the windowed EXE does not have.
+
+### Security hardening
+
+- **TLS.** Handshakes run per connection, in a worker thread with a timeout, so a slow or idle client can no longer stall `accept()` for everyone.
+- **Connections.** Concurrent connections are capped, and listeners use `SO_EXCLUSIVEADDRUSE` on Windows.
+- **HTTP.** Correct HTTP/1.1 keep-alive with idle timeouts, and request bodies are read before any lock is taken.
+- **Web protections.**
+  - A Host-header allowlist, against DNS rebinding.
+  - An Origin / `Sec-Fetch-Site` check on every change.
+  - A strict CSP with no inline script.
+  - COOP and CORP headers, and a generic `Server` header.
+- **TLS key storage.** The certificate's private key moved from the vault folder to `%APPDATA%\CryptHaven\tls`. It is encrypted at rest, with a DPAPI-protected passphrase. An existing `vault_cert.pem` and `vault_key.pem` are imported on first run and then removed from the vault folder.
+- **Input validation.** Stricter folder and file-name validation, including names that normalise to empty. Session count is capped.
+- **Writes.** Ciphertext writes are create-only and must carry the v3 header. A refused or abandoned rewrite is rolled back and expires after 10 minutes, so it can't leave the vault blocked.
+- **Image decoding.** Pillow decoding limits and decompression-bomb errors apply in the reference engine and tools.
+
+### Upgrade notes
+
+- The first unlock after upgrading must be done in a browser on the PC itself. It enrols the sign-in verifier; after that, any device works.
+- Downloads are a convenience switch: anyone who can unlock can save what they see.
+- Server-side export is replaced by in-browser ZIP downloads.
+- Chrome and Edge cannot display HEIC photos or play HEVC video. Safari can.
+- Videos are decrypted whole in browser memory before playing.
+
 ### Transport Security
 
 - The HTTPS listener now prefers TLS 1.3 hybrid post-quantum key exchange, `X25519MLKEM768` (X25519 + ML-KEM-768), through Python 3.15's `ssl` module and OpenSSL 3.5. A client that supports the hybrid group but leads with an X25519 key share is moved to the hybrid group with a HelloRetryRequest.

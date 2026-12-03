@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#0a0c10">
+<meta name="robots" content="noindex, nofollow">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="CryptHaven">
+<title>Unlock · CryptHaven</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/assets/icon-180.png">
+<link rel="manifest" href="/assets/manifest.webmanifest">
+<link rel="stylesheet" href="/assets/app.css?v={{VERSION}}">
+<script src="/assets/theme.js?v={{VERSION}}"></script>
+</head>
+<body class="app locked">
+<!--ICONS-->
+<div class="lock-screen" id="lock-screen">
+<main class="login-card" aria-label="Unlock CryptHaven">
+  <div class="login-brand">
+    <span class="brand-mark"><svg class="brand-glyph" viewBox="0 0 64 64"><use href="#i-brand"/></svg></span>
+    <div>
+      <h1 id="login-title">Unlock your vault</h1>
+      <p id="login-sub">Your password never leaves this device. Decryption happens right here in the browser.</p>
+    </div>
+  </div>
+
+  <form class="login-form" id="login-form" novalidate autocomplete="on">
+    <div class="login-alert info" id="login-notice" hidden><svg class="icon sm"><use href="#i-info"/></svg><span></span></div>
+    <div class="login-alert error" id="login-error" role="alert" hidden><svg class="icon sm"><use href="#i-alert"/></svg><span></span></div>
+
+    <div class="field">
+      <label for="password">Master password</label>
+      <div class="input-wrap">
+        <input class="input" id="password" name="password" type="password" autocomplete="current-password" required autofocus spellcheck="false" autocapitalize="off">
+        <button class="icon-btn" type="button" id="toggle-password" aria-label="Show password" aria-pressed="false"><svg class="icon sm"><use href="#i-eye"/></svg></button>
+      </div>
+      <div class="strength" id="strength" data-score="0" hidden aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+      <span class="hint" id="password-hint" hidden></span>
+      <span class="hint" id="caps-hint" hidden>Caps Lock is on</span>
+    </div>
+
+    <div class="field" id="confirm-field" hidden>
+      <label for="confirm">Confirm password</label>
+      <input class="input" id="confirm" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off">
+    </div>
+
+    <button class="btn primary lg block" id="submit" type="submit"><span id="submit-label">Unlock</span></button>
+    <p class="hint center" id="kdf-hint">Key derivation (Argon2id, 64 MiB) runs on this device and takes a few seconds.</p>
+  </form>
+
+  <div class="login-foot">
+    <span class="conn-badge" id="conn-badge" title="Connection security"><span class="dot"></span><span id="conn-text">Checking connection…</span></span>
+    <span id="version"></span>
+  </div>
+</main>
+</div>
+<a class="sr-only" href="#content">Skip to gallery</a>
+<div class="shell" id="shell" hidden>
+  <aside class="sidebar" id="sidebar" aria-label="Library">
+    <div class="sidebar-brand">
+      <span class="brand-mark"><svg class="brand-glyph" viewBox="0 0 64 64"><use href="#i-brand"/></svg></span>
+      <div><b>CryptHaven</b><small id="vault-subtitle">Encrypted vault</small></div>
+    </div>
+    <div class="sidebar-scroll">
+      <nav class="nav-section" aria-label="Library">
+        <div class="nav-title">Library</div>
+        <button class="nav-item" data-view="__ALL__"><svg class="icon"><use href="#i-images"/></svg><span class="label-text">All media</span><span class="count" data-count="__ALL__"></span></button>
+        <button class="nav-item" data-view="__FAVORITES__"><svg class="icon"><use href="#i-star"/></svg><span class="label-text">Favorites</span><span class="count" data-count="__FAVORITES__"></span></button>
+        <button class="nav-item" data-view="__UNCATEGORIZED__"><svg class="icon"><use href="#i-inbox"/></svg><span class="label-text">Uncategorized</span><span class="count" data-count="__UNCATEGORIZED__"></span></button>
+      </nav>
+      <nav class="nav-section" aria-label="Folders">
+        <div class="nav-title"><span>Folders</span><button class="icon-btn" id="new-folder-btn" title="New folder" aria-label="New folder"><svg class="icon sm"><use href="#i-plus"/></svg></button></div>
+        <div id="folder-tree" role="tree" aria-label="Folders"></div>
+      </nav>
+    </div>
+    <div class="sidebar-foot">
+      <div class="storage" id="storage" hidden>
+        <div class="label" id="storage-label">Vault</div>
+        <div class="meter" aria-hidden="true"><i id="storage-meter"></i></div>
+        <small id="storage-text"></small>
+      </div>
+      <div class="sidebar-actions">
+        <button class="btn ghost" id="settings-btn"><svg class="icon sm"><use href="#i-settings"/></svg>Settings</button>
+        <button class="btn ghost" id="lock-btn" title="Lock vault (Ctrl+L)"><svg class="icon sm"><use href="#i-lock"/></svg>Lock</button>
+      </div>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim"></div>
+
+  <main class="main">
+    <header class="topbar">
+      <button class="icon-btn menu-btn" id="menu-btn" aria-label="Open folders" aria-controls="sidebar"><svg class="icon"><use href="#i-menu"/></svg></button>
+      <div class="title-block">
+        <h1 id="view-title">All media</h1>
+        <div class="crumbs" id="crumbs"></div>
+        <span class="sub" id="view-sub"></span>
+      </div>
+      <div class="search" role="search">
+        <svg class="icon sm"><use href="#i-search"/></svg>
+        <input class="input" id="search" type="search" placeholder="Search this view" autocomplete="off" spellcheck="false" aria-label="Search by file name">
+        <button class="icon-btn clear" id="search-clear" aria-label="Clear search" hidden><svg class="icon sm"><use href="#i-x"/></svg></button>
+      </div>
+      <button class="icon-btn hide-lg-up" id="search-toggle" aria-label="Search"><svg class="icon"><use href="#i-search"/></svg></button>
+      <button class="icon-btn" id="sort-btn" aria-label="Sort" aria-haspopup="menu" title="Sort"><svg class="icon"><use href="#i-sort"/></svg></button>
+      <button class="icon-btn" id="select-btn" aria-label="Select items" aria-pressed="false" title="Select (S)"><svg class="icon"><use href="#i-select"/></svg></button>
+      <span class="toolbar-sep hide-sm"></span>
+      <button class="btn primary" id="upload-btn"><svg class="icon sm"><use href="#i-upload"/></svg><span class="hide-sm">Upload</span></button>
+      <input type="file" id="file-input" multiple accept="image/*,video/*,.heic,.heif,.mov" hidden>
+    </header>
+
+    <div class="filterbar" role="toolbar" aria-label="Filter by type">
+      <button class="chip" data-type="all" aria-pressed="true">All</button>
+      <button class="chip" data-type="photos" aria-pressed="false"><svg class="icon sm"><use href="#i-image"/></svg>Photos</button>
+      <button class="chip" data-type="videos" aria-pressed="false"><svg class="icon sm"><use href="#i-film"/></svg>Videos</button>
+      <button class="chip" data-type="live" aria-pressed="false"><svg class="icon sm"><use href="#i-live"/></svg>Live</button>
+      <span class="spacer"></span>
+      <label class="density" title="Thumbnail size"><svg class="icon sm"><use href="#i-grid"/></svg><input type="range" id="density" min="90" max="300" step="2" aria-label="Thumbnail size"></label>
+    </div>
+
+    <section class="content" id="content" tabindex="-1" aria-live="polite"></section>
+
+    <div class="selbar" id="selbar" role="toolbar" aria-label="Selection">
+      <button class="icon-btn" id="sel-cancel" aria-label="Cancel selection" title="Cancel (Esc)"><svg class="icon"><use href="#i-x"/></svg></button>
+      <span class="count" id="sel-count">0 selected</span>
+      <span class="sep"></span>
+      <button class="btn ghost" id="sel-all" title="Select all (Ctrl+A)"><svg class="icon sm"><use href="#i-select"/></svg><span class="txt">All</span></button>
+      <button class="btn ghost" id="sel-star"><svg class="icon sm"><use href="#i-star"/></svg><span class="txt">Favorite</span></button>
+      <button class="btn ghost" id="sel-move"><svg class="icon sm"><use href="#i-folder-move"/></svg><span class="txt">Move</span></button>
+      <button class="btn ghost" id="sel-download" hidden><svg class="icon sm"><use href="#i-download"/></svg><span class="txt">Download</span></button>
+      <button class="btn subtle-danger" id="sel-delete"><svg class="icon sm"><use href="#i-trash"/></svg><span class="txt">Delete</span></button>
+    </div>
+  </main>
+</div>
+
+<div class="drop-overlay" id="drop-overlay" aria-hidden="true"><div class="card"><svg class="icon"><use href="#i-upload"/></svg>Drop to encrypt &amp; upload<small id="drop-target">into All media</small></div></div>
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<div class="privacy" id="privacy" aria-hidden="true"><div><span class="brand-mark"><svg class="brand-glyph" viewBox="0 0 64 64"><use href="#i-brand"/></svg></span>Content hidden while CryptHaven is in the background</div></div>
+<script src="/assets/vault.js?v={{VERSION}}" defer></script>
+<script src="/assets/app.js?v={{VERSION}}" defer></script>
+</body>
+</html>

@@ -5,39 +5,60 @@
 | Version | Supported |
 |---------|-----------|
 | v0.3.x  | ✅ Active |
-| v0.2.x  | ⚠️ Upgrade recommended — lacks transactional v3 hardening |
-| v0.1.x  | ⚠️ Upgrade recommended — uses legacy Fernet (AES-128-CBC) encryption |
+| v0.2.x  | ⚠️ Upgrade recommended. Lacks transactional v3 hardening |
+| v0.1.x  | ⚠️ Upgrade recommended. Uses legacy Fernet (AES-128-CBC) encryption |
 
-## Encryption Overview
+## Security model (v0.3.3+)
 
-CryptHaven v0.3.0+ uses the following cryptographic primitives:
+CryptHaven v0.3.3 moves all vault cryptography into the browser. The local server stores and serves ciphertext. It never receives the vault password, and never holds the key-encryption key, the data-encryption key, or decrypted media. The full design, and what it does and does not protect, is in [docs/ZERO_KNOWLEDGE.md](docs/ZERO_KNOWLEDGE.md).
 
-- **AES-256-GCM** authenticated encryption (via Python `cryptography` library)
-- **Argon2id** key derivation (time_cost=3, memory_cost=64MB, parallelism=4)
-- **Versioned DEK/KEK envelope** with atomic replacement (password changes do not re-encrypt media)
-- **Context-bound v3 ciphertexts** that authenticate whether data belongs to the index, a media ID, or a thumbnail ID
-- **CSRF** token protection on all state-changing endpoints
-- **TLS 1.3** with HSTS for transport security (v0.3.3+). Key exchange prefers hybrid post-quantum `X25519MLKEM768`. Strict mode requires it; compat mode explicitly re-enables TLS 1.2.
+### At rest (format unchanged since v0.3.0)
 
-Legacy v0.1.x vaults using Fernet (AES-128-CBC + HMAC-SHA256) and v0.2.x vaults using AES-GCM without context binding remain readable. Both can be migrated to v3 through the authenticated admin workflow.
+- **Encryption.** AES-256-GCM for the index, media and thumbnails. Associated data binds each ciphertext to its role and identifier (`CryptHaven:v3:<context>`).
+- **Key wrapping.** A versioned key envelope wraps a random 256-bit DEK under an Argon2id-derived KEK (time_cost=3, memory_cost=64 MiB, parallelism=4, 256-bit salt). A password change re-wraps the DEK without re-encrypting media.
+- **Legacy formats.** v0.1.x vaults (Fernet: AES-128-CBC + HMAC-SHA256, PBKDF2) and v0.2.x vaults (AES-GCM without context binding) remain readable. Both can be migrated to v3 from the browser.
 
-The migration performs a strict preflight before changing live data. Every indexed media and thumbnail ciphertext must exist, every file in the encrypted data directory must have a known index context, and duplicate identifiers may not cross media/thumbnail contexts. Internal folder-placeholder records intentionally have no payload and are excluded. CryptHaven then stages and authenticates every v3 replacement before a journaled directory/index/envelope commit. Pre-commit interruptions roll back; post-commit recovery removes obsolete v1/v2 key files and temporary backups. This design intentionally fails closed when ciphertext cannot be migrated unambiguously.
+### In the browser
 
-v0.3.1 adds an authenticated integrity scanner and narrowly scoped repair workflow. It never invents missing media content: thumbnail references may be cleared for regeneration, missing media records require explicit confirmation, and unindexed ciphertext is quarantined rather than deleted. Each repair preserves the encrypted pre-repair index and a manifest in `vault_recovery`.
+- **Implementation.** Key derivation uses hash-wasm 4.12.0, bundled unmodified, running Argon2id in a Web Worker. Encryption and decryption use the browser's WebCrypto API. Both are byte-compatible with the Python reference implementation, which is tested in both directions.
+- **Keys.** The DEK is held as a non-extractable `CryptoKey`. Locking, closing the tab or 15 minutes of inactivity drops the keys and all decrypted object URLs.
+- **Sign-in.** The browser sends the server only `token = SHA-256("CryptHaven-auth-v1:" ‖ Argon2id output)`. The server compares `SHA-256(token)` with `vault_auth.json`. The token cannot decrypt anything.
 
-LAN listeners are restricted to loopback and detected RFC1918 addresses. CGNAT and tunnel ranges such as Cloudflare WARP's `100.64.0.0/10` are not treated as trusted LAN addresses. CryptHaven regenerates its self-signed certificate when the certificate/key pair is invalid, near expiry, mismatched, or missing an active LAN address from its subject-alternative names.
+### Server hardening
 
-v0.3.3 changes only the HTTPS transport. TLS is provided by Python's `ssl` module backed by OpenSSL 3.5 (bundled in the Windows EXE). CryptHaven implements no cryptography of its own.
+- **Request handling.**
+  - Strict request-size limits and a cap on concurrent connections.
+  - Per-connection TLS handshakes with timeouts, and HTTP keep-alive with idle timeouts.
+- **Web protections.**
+  - CSRF tokens on every authenticated change, plus an Origin / `Sec-Fetch-Site` check.
+  - A Host-header allowlist against DNS rebinding.
+  - A strict Content-Security-Policy (`script-src 'self' 'wasm-unsafe-eval'`, no inline script), plus COOP, CORP, `X-Frame-Options` and `nosniff`.
+- **Sessions.**
+  - HttpOnly, Secure, SameSite=Strict cookies, ending after 15 minutes of inactivity or 8 hours.
+  - **Lock** ends every session.
+  - The server locks an IP out for 15 minutes after 5 failed sign-ins.
+- **Writes.** Blobs are create-only and must carry the v3 header. Index updates use optimistic concurrency (`If-Match`). Migration and key rotation go through a journaled swap with recovery bundles and automatic rollback.
+- **Setup.** First-time setup (creating a vault, or enrolling the sign-in verifier after an upgrade) is accepted only from the PC itself.
+- **Paths.** All file access is confined to the vault's `data` directory, with validated identifiers.
+- **TLS key storage.** The certificate's private key is kept in `%APPDATA%\CryptHaven\tls`, encrypted with a passphrase that Windows DPAPI protects. It is no longer stored in the vault folder.
 
-- **Hybrid key exchange.** `X25519MLKEM768` protects recorded LAN traffic against future quantum decryption. Server authentication still relies on the RSA-2048 self-signed certificate and is therefore classical.
-- **Verified before serving.** The chosen mode is checked with in-process handshakes before any listener binds. HTTPS refuses to start if the policy cannot be enforced.
-- **Further detail.** See `docs/TRANSPORT_SECURITY.md` for the modes, verification steps and the remaining classical components.
+### Transport
 
-Users should still keep an independent, offline or otherwise separately protected backup before migration. Transactional recovery protects against application interruption; it does not replace disaster recovery for disk failure, filesystem corruption, malware, or operator deletion.
+TLS 1.3 by default, with HSTS. Key exchange prefers hybrid post-quantum `X25519MLKEM768`. Strict mode requires it; compat mode explicitly re-enables TLS 1.2. The chosen mode is verified with in-process handshakes before any listener binds.
+
+The self-signed certificate is RSA-2048, so **server authentication is classical**. See [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md).
+
+### Integrity and recovery
+
+- **Integrity scan.** Runs in the browser. It reports missing media or thumbnails, unindexed ciphertext, unexpected entries and context conflicts.
+- **Repairs.** They never invent content. Unindexed ciphertext is quarantined rather than deleted.
+- **Recovery bundles.** Password changes, quarantines and integrity repairs keep the encrypted pre-change index and envelope in `vault_recovery`. Migrations and key rotations keep journaled backups until the swap completes. Deleting photos is final.
+
+Keep an independent, separately protected backup before any migration. Transactional recovery protects against interruption. It does not replace disaster recovery for disk failure, malware or deletion.
 
 ## Reporting a Vulnerability
 
-Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests. 
+Please do not report security vulnerabilities through public GitHub issues, discussions, or pull requests.
 
 Instead, report them via GitHub Security Advisories by clicking on the "Security" tab in this repository and selecting "Report a vulnerability".
 
@@ -48,10 +69,15 @@ Instead, report them via GitHub Security Advisories by clicking on the "Security
 
 ### What Constitutes a Vulnerability
 - Authentication or authorization bypass
+- Any path by which the server process could obtain the password, a key, or plaintext
 - Cross-site scripting (XSS) or Cross-Site Request Forgery (CSRF) in the web UI
 - Weaknesses in the encryption or key derivation implementation
 - Path traversal or arbitrary file access
 - Session token leakage or fixation
 
 ### Scope Note
-CryptHaven is designed as a **trusted local-network server** and is **not** intended for direct public-internet exposure. The running process has access to the password-derived key, DEK, and plaintext while unlocked, so host compromise is outside the at-rest protection model. The default self-signed certificate provides encryption but must be explicitly verified or trusted to resist an active LAN impersonation attack.
+CryptHaven is designed as a **trusted local-network server** and is **not** intended for direct public-internet exposure.
+
+- **The host serves the gallery's code.** A compromised host could serve modified JavaScript that captures the password at the next unlock. Keeping the host PC trustworthy is therefore part of the model.
+- **The unlocked device.** A device with an unlocked gallery holds the DEK and the decrypted media you are viewing. Malware on that device is out of scope.
+- **The certificate.** The default self-signed certificate encrypts traffic, but it must be explicitly verified or trusted to resist an active impersonation attack on the LAN.

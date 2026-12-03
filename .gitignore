@@ -10,6 +10,7 @@ vault/vault_index.json
 vault/vault_cert.pem
 vault/vault_key.pem
 vault/vault_migration.json
+vault/vault_auth.json
 vault/.migration-*/
 vault/vault_recovery/
 vault/Exported_Decrypted_Media/

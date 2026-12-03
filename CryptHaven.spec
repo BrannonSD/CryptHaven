@@ -5,7 +5,7 @@ a = Analysis(
     ['crypthaven_server.py'],
     pathex=[],
     binaries=[],
-    datas=[],
+    datas=[('web', 'web')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

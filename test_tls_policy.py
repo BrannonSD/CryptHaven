@@ -13,10 +13,13 @@ import socket
 import ssl
 import tempfile
 import threading
+import os
 import unittest
 from unittest import mock
 
-import crypthaven_server as cs
+os.environ.setdefault("CRYPTHAVEN_TLS_DIR", tempfile.mkdtemp(prefix="crypthaven_test_tls_store_"))
+
+import crypthaven_server as cs  # noqa: E402
 
 
 HYBRID_SUPPORTED, HYBRID_REASON = cs.tls_runtime_hybrid_support()
@@ -54,6 +57,7 @@ class TemporaryVaultTLSTestCase(unittest.TestCase):
         cs.lock_vault()
         self.temp_dir = tempfile.mkdtemp(prefix="crypthaven_tls_policy_test_")
         cs.set_vault_folder(self.temp_dir)
+        cs.configure_tls_store(os.path.join(self.temp_dir, "tls-store"))
         self.patches = [
             mock.patch.object(cs, "LAN_IPS", []),
             mock.patch.object(cs, "LOCAL_IP", "127.0.0.1"),

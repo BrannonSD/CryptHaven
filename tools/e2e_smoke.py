@@ -1,0 +1,556 @@
+"""Headless end-to-end session against a running CryptHaven (synthetic vault only).
+
+Drives the real web UI with Playwright: sign-in, browsing, search, filters, the
+viewer, favorites, selection, move, upload, folders, settings, maintenance,
+theme, lock. Fails on any console error, CSP violation, script dialog or page
+error, and writes screenshots for visual review.
+
+    python tools/e2e_smoke.py --base-url https://127.0.0.1:28443 --password ... --out shots
+           [--browser edge|webkit|both] [--skip-mutations]
+
+Requires: pip install playwright (Edge is used through channel="msedge";
+WebKit needs `playwright install webkit`).
+"""
+import argparse
+import io
+import json
+import os
+import re
+import sys
+import time
+
+from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
+
+PHOTO_TILE = ".tile[data-id]"
+
+
+class Session:
+    def __init__(self, page, name, out, password):
+        self.page, self.name, self.out = page, name, out
+        self.problems = []
+        self.steps = []
+        self.password = password.encode("utf-8")
+        self.requests = 0
+        self.shooting = False
+        self.ciphertext_responses = 0
+        page.on("console", self._console)
+        page.on("response", self._response)
+        page.on("request", self._request)
+        page.on("pageerror", lambda error: self.problems.append(f"pageerror: {error}"))
+        page.on("dialog", self._dialog)
+
+    def _console(self, message):
+        text = message.text
+        if text.startswith("Failed to load resource"):
+            return  # reported with its URL by _response
+        if self.shooting and "Content Security Policy" in text:
+            return  # Playwright's WebKit screenshot injects a stylesheet; the page itself has none
+
+        if message.type == "error" or "Content Security Policy" in text or "Refused to" in text:
+            # Expected 404/415 noise for synthetic videos without thumbnails is not an error the user sees.
+            if re.search(r"status of (404|415)", text) and "/thumb/" in text:
+                return
+            # The wrong-password step and the final lock legitimately produce 401s.
+            if "status of 401" in text:
+                return
+            where = message.location or {}
+            self.problems.append(f"console {message.type}: {text} @ {where.get('url', '')}:{where.get('lineNumber', '')} [{self.steps[-1] if self.steps else 'start'}]")
+
+    def _request(self, request):
+        # Zero-knowledge check: the password must never be sent anywhere.
+        self.requests += 1
+        body = request.post_data_buffer
+        if body and self.password in body:
+            self.problems.append(f"PASSWORD SENT to {request.url}")
+
+    def _response(self, response):
+        path_only = "/" + response.url.split("://", 1)[-1].split("/", 1)[-1].split("?")[0]
+        content_type = (response.headers.get("content-type") or "").split(";")[0]
+        if response.request.method == "GET" and (path_only.startswith("/api/vault/blob/") or path_only == "/api/vault/index"):
+            self.ciphertext_responses += 1
+            if content_type != "application/octet-stream":
+                self.problems.append(f"blob served as {content_type}")
+        elif (content_type.startswith(("image/", "video/")) and not path_only.startswith("/assets/")
+              and not response.url.startswith("blob:")):
+            self.problems.append(f"PLAINTEXT MEDIA from server: {content_type} {path_only}")
+        if response.status < 400:
+            return
+        path = response.url.split("://", 1)[-1].split("/", 1)[-1]
+        if response.status == 401 and (path.startswith("login") or path.startswith("api/")):
+            return  # wrong-password step and post-lock requests
+        self.problems.append(f"HTTP {response.status} /{path.split('?')[0]}")
+
+    def _dialog(self, dialog):
+        self.problems.append(f"unexpected script dialog: {dialog.type} {dialog.message!r}")
+        dialog.dismiss()
+
+    def shot(self, label, full_page=False):
+        path = os.path.join(self.out, f"{self.name}-{label}.png")
+        # caret="initial": Playwright otherwise injects a stylesheet that a strict CSP (correctly) refuses.
+        self.shooting = True
+        try:
+            self.page.screenshot(path=path, full_page=full_page, caret="initial")
+            self.page.wait_for_timeout(150)
+        finally:
+            self.shooting = False
+        return path
+
+    def step(self, label):
+        self.steps.append(label)
+        print(f"  [{self.name}] {label}", flush=True)
+
+
+def synthetic_jpeg():
+    from PIL import Image, ImageDraw
+    image = Image.new("RGB", (900, 600), (30, 120, 200))
+    ImageDraw.Draw(image).ellipse((300, 150, 600, 450), fill=(250, 200, 40))
+    buffer = io.BytesIO()
+    image.save(buffer, "JPEG", quality=88)
+    return buffer.getvalue()
+
+
+def sign_in(s, base, password):
+    page = s.page
+    page.goto(f"{base}/", wait_until="networkidle")
+    expect(page.locator("#login-title")).to_have_text("Unlock your vault")
+    expect(page.locator("#conn-text")).not_to_have_text("Checking connection…", timeout=10000)
+    s.step(f"connection badge: {page.locator('#conn-text').inner_text()}")
+    s.shot("01-login")
+    page.fill("#password", "definitely the wrong password")
+    page.click("#submit")
+    expect(page.locator("#login-error")).to_be_visible(timeout=20000)
+    s.step("wrong password rejected with inline error")
+    s.shot("02-login-error")
+    started = time.time()
+    page.fill("#password", password)
+    page.click("#submit")
+    page.wait_for_url(re.compile(r".*/#/all$"), timeout=60000)
+    expect(page.locator(PHOTO_TILE).first).to_be_visible(timeout=30000)
+    s.step(f"unlocked in {time.time() - started:.1f}s (Argon2id + unwrap + index decrypt in the browser)")
+
+
+def browse(s):
+    page = s.page
+    page.wait_for_function("() => document.querySelectorAll('.tile img.loaded').length > 10", timeout=30000)
+    count = page.locator(PHOTO_TILE).count()
+    assert count > 100, f"expected a large library, saw {count} tiles"
+    sub = page.locator("#view-sub").inner_text()
+    loaded = page.locator(".tile img.loaded").count()
+    s.step(f"all media: {count} tiles, header '{sub}', {loaded} thumbnails decrypted so far")
+    page.wait_for_function("() => [...document.querySelectorAll('.tile')].slice(0, 6).every((t) => t.querySelector('img.loaded') || !t.classList.contains('loading'))", timeout=20000)
+    s.step("the first visible tiles decrypted first")
+    page.wait_for_timeout(400)
+    s.shot("03-gallery")
+    # Sidebar navigation into a nested folder.
+    open_drawer(page)
+    if page.evaluate("innerWidth <= 760"):
+        s.shot("04-drawer")
+    page.locator("#folder-tree .nav-item", has_text="Trips").first.click()
+    expect(page.locator("#view-title")).to_have_text("Trips")
+    expect(page.locator(".chip", has_text="Japan 2025")).to_be_visible()
+    page.locator(".chip", has_text="Japan 2025").click()
+    page.locator(".chip", has_text="Kyoto").click()
+    expect(page.locator("#view-title")).to_have_text("Kyoto")
+    expect(page.locator(".skeleton-grid")).to_have_count(0, timeout=10000)
+    s.step(f"nested folder Trips › Japan 2025 › Kyoto: {page.locator(PHOTO_TILE).count()} tiles")
+    s.shot("05-folder")
+    page.go_back()
+    expect(page.locator("#view-title")).to_have_text("Japan 2025")
+    s.step("browser Back returns to the parent folder")
+    page.goto(page.url.split("#")[0] + "#/all")
+    expect(page.locator("#view-title")).to_have_text("All media")
+    # Filters and search.
+    page.locator(".chip[data-type='videos']").click()
+    page.wait_for_timeout(400)
+    videos = page.locator(PHOTO_TILE).count()
+    s.step(f"videos filter: {videos} tiles")
+    assert 0 < videos < 200, videos
+    page.locator(".chip[data-type='live']").click()
+    page.wait_for_timeout(300)
+    assert page.locator(".tile .live").count() >= 1, "live photos missing"
+    page.locator(".chip[data-type='all']").click()
+    if not page.locator("#search").is_visible():
+        page.click("#search-toggle")
+    page.fill("#search", "<img")
+    page.wait_for_timeout(400)
+    tiles = page.locator(PHOTO_TILE)
+    assert tiles.count() == 1, f"markup-named file search returned {tiles.count()}"
+    assert page.locator("img[src='x']").count() == 0, "filename markup was rendered as HTML"
+    s.step("file named '<img src=x onerror=alert(1)>.jpg' renders as inert text")
+    clear_search(page)
+
+
+def viewer(s, mobile):
+    page = s.page
+    page.locator(".chip[data-type='photos']").click()
+    page.wait_for_timeout(300)
+    page.locator(PHOTO_TILE).nth(2).click()
+    expect(page.locator(".viewer")).to_be_visible()
+    expect(page.locator(".viewer .slide[data-active='true'] img.full.loaded")).to_be_visible(timeout=15000)
+    title = page.locator(".viewer .vbar .title b").inner_text()
+    s.step(f"viewer opened on '{title}'")
+    page.wait_for_timeout(400)
+    s.shot("06-viewer")
+    if mobile:
+        box = page.locator(".viewer .stage").bounding_box()
+        y = box["y"] + box["height"] / 2
+        page.mouse.move(box["x"] + box["width"] * 0.8, y)
+        page.mouse.down()
+        page.mouse.move(box["x"] + box["width"] * 0.2, y, steps=8)
+        page.mouse.up()
+    else:
+        page.keyboard.press("ArrowRight")
+    page.wait_for_timeout(600)
+    title2 = page.locator(".viewer .vbar .title b").inner_text()
+    assert title2 != title, "next item did not open"
+    s.step(f"next item via {'swipe' if mobile else 'arrow key'}: '{title2}'")
+    star = page.locator(".viewer .vbar button[aria-label='Favorite']")
+    before = star.get_attribute("aria-pressed")
+    star.click()
+    expect(star).not_to_have_attribute("aria-pressed", before, timeout=5000)
+    star.click()
+    expect(star).to_have_attribute("aria-pressed", before, timeout=5000)
+    s.step("favorite toggled on and off from the viewer")
+    page.locator(".viewer button[aria-label='Details']").click()
+    expect(page.locator(".viewer .info")).to_be_visible()
+    s.shot("07-viewer-details")
+    page.locator(".viewer button[aria-label='Close details']").click()
+    if not mobile:
+        page.keyboard.press("+")
+        page.wait_for_timeout(300)
+        zoom = page.locator(".viewer .zoom-pill output").inner_text()
+        assert zoom != "100%", zoom
+        s.step(f"zoomed to {zoom}")
+        page.keyboard.press("0")
+    page.locator(".viewer button[aria-label='Close viewer']").click()
+    expect(page.locator(".viewer")).to_have_count(0)
+    # Video playback in the gallery's own player.
+    page.locator(".chip[data-type='videos']").click()
+    page.wait_for_timeout(300)
+    page.locator(PHOTO_TILE).first.click()
+    page.wait_for_function("""() => {
+        const v = document.querySelector('.viewer .slide[data-active="true"] .player video');
+        const failed = [...document.querySelectorAll('.viewer .slide[data-active="true"] .state')].some((n) => /can.t play/.test(n.textContent));
+        return (v && v.readyState >= 2) || failed;
+    }""", timeout=30000)
+    vid = ".viewer .slide[data-active='true'] .player video"
+    if page.locator(vid).count() == 0:
+        s.step("video: this browser build cannot decode H.264; the player shows a clear message instead")
+    else:
+        page.wait_for_function("""() => { const v = document.querySelector('.viewer .slide[data-active="true"] .player video'); return v && v.currentTime > 0.3; }""", timeout=10000)
+        s.step("player: video decoded and playing")
+        page.keyboard.press("k")
+        page.wait_for_timeout(200)
+        assert page.evaluate("""() => document.querySelector('.viewer .slide[data-active="true"] .player video').paused"""), "K did not pause"
+        expect(page.locator(".viewer .player-big")).to_be_visible()
+        track = page.locator(".viewer .player-track").bounding_box()
+        page.mouse.click(track["x"] + track["width"] * 0.5, track["y"] + track["height"] / 2)
+        info = page.evaluate("""() => { const v = document.querySelector('.viewer .slide[data-active="true"] .player video'); return { t: v.currentTime, d: v.duration }; }""")
+        assert abs(info["t"] - info["d"] / 2) < 0.6, f"seek bar click went to {info}"
+        s.step(f"player: K pauses, the seek bar jumps to {info['t']:.1f}s of {info['d']:.1f}s")
+        page.keyboard.press("m")
+        expect(page.locator(".viewer .player-bar button[aria-label='Unmute']")).to_be_visible()
+        page.keyboard.press("m")
+        page.locator(".viewer .player-speed").click()
+        page.locator(".menu button", has_text="1.5×").click()
+        assert page.evaluate("""() => document.querySelector('.viewer .slide[data-active="true"] .player video').playbackRate""") == 1.5
+        loop = page.locator(".viewer .player-bar button[aria-label='Loop']")
+        loop.click()
+        expect(loop).to_have_attribute("aria-pressed", "true")
+        s.step("player: mute, 1.5× speed and loop controls work")
+        page.mouse.move(400, 300)
+        page.wait_for_timeout(300)
+        s.shot("08-video")
+        stage = page.locator(".viewer .stage").bounding_box()
+        paused = lambda: page.evaluate("""() => document.querySelector('.viewer .slide[data-active="true"] .player video').paused""")
+        before = paused()
+        page.mouse.click(stage["x"] + stage["width"] * 0.25, stage["y"] + stage["height"] * 0.5)
+        page.wait_for_timeout(350)
+        assert paused() != before, "clicking the picture did not play/pause"
+        title = page.locator(".viewer .vbar .title b").inner_text()
+        page.keyboard.press("ArrowRight")
+        page.wait_for_timeout(500)
+        assert page.locator(".viewer .vbar .title b").inner_text() != title, "arrow key did not move past a video"
+        s.step("player: clicking the picture plays/pauses; arrow keys still move to the next video")
+    page.keyboard.press("Escape")
+    expect(page.locator(".viewer")).to_have_count(0)
+    page.locator(".chip[data-type='all']").click()
+
+
+def search_for(page, text):
+    if not page.locator("#search").is_visible():
+        page.click("#search-toggle")
+    page.fill("#search", text)
+    page.wait_for_timeout(450)
+
+
+def clear_search(page):
+    page.fill("#search", "")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(300)
+
+
+def live_photos(s):
+    """Current-model Live Photos: still + motion clip, plays on open and on press-and-hold."""
+    page = s.page
+    search_for(page, "IMG_0050")
+    tiles = page.locator(PHOTO_TILE)
+    assert tiles.count() == 1, f"IMG_0050 search returned {tiles.count()} tiles (the motion clip must be hidden)"
+    expect(tiles.first.locator(".live")).to_be_visible()
+    tiles.first.click()
+    expect(page.locator(".viewer .slide[data-active='true'] img.full.loaded")).to_be_visible(timeout=15000)
+    page.wait_for_function("""() => { const v = document.querySelector('.viewer .slide[data-active="true"] video.live-motion'); return v && (v.readyState >= 2 || v.error); }""", timeout=20000)
+    if page.evaluate("""() => Boolean(document.querySelector('.viewer .slide[data-active="true"] video.live-motion').error)"""):
+        expect(page.locator(".viewer .live-tag")).to_be_hidden()
+        s.step("live photo: still shown; this browser build cannot decode the H.264 motion clip, so the LIVE control hides")
+    else:
+        expect(page.locator(".viewer .live-tag")).to_be_visible()
+        title = page.locator(".viewer .vbar .title b").inner_text()
+        # Plays once (muted) when opened, then returns to the still.
+        page.wait_for_function("""() => !document.querySelector('.viewer .slide[data-active="true"] .media-box').classList.contains('live-playing')""", timeout=15000)
+        s.step("live photo: motion played once on open and returned to the still")
+        box = page.locator(".viewer .stage").bounding_box()
+        page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+        page.mouse.down()
+        page.wait_for_timeout(700)
+        playing = page.evaluate("""() => { const b = document.querySelector('.viewer .slide[data-active="true"] .media-box'); const v = b.querySelector('video.live-motion'); return { playing: b.classList.contains('live-playing'), muted: v.muted, t: v.currentTime }; }""")
+        s.shot("08b-live-hold")
+        page.mouse.up()
+        page.wait_for_timeout(300)
+        assert playing["playing"] and playing["t"] > 0.1, f"press-and-hold did not play the motion: {playing}"
+        assert not page.locator(".viewer .slide[data-active='true'] .media-box.live-playing").count(), "motion kept playing after release"
+        assert page.locator(".viewer .vbar .title b").inner_text() == title, "press-and-hold navigated away"
+        s.step(f"live photo: press-and-hold plays the motion{' with sound' if not playing['muted'] else ' (muted: autoplay policy)'}, release returns to the still")
+        page.locator(".viewer .live-tag").click()
+        expect(page.locator(".viewer .slide[data-active='true'] .media-box.live-playing")).to_have_count(1, timeout=3000)
+        s.step("live photo: the LIVE badge replays the motion")
+    page.keyboard.press("Escape")
+    expect(page.locator(".viewer")).to_have_count(0)
+    # HEIC still (the iPhone default): full quality in Safari, preview frame elsewhere.
+    search_for(page, "IMG_0051")
+    page.locator(PHOTO_TILE).first.click()
+    expect(page.locator(".viewer .slide[data-active='true'] img.full.loaded")).to_be_visible(timeout=15000)
+    note = page.locator(".viewer .viewer-note").count()
+    s.step("HEIC live photo: " + ("shown as its preview frame with a note (no HEIC decoder in this browser)" if note else "displayed at full quality"))
+    page.wait_for_timeout(700)
+    s.shot("08c-live-heic")
+    page.keyboard.press("Escape")
+    expect(page.locator(".viewer")).to_have_count(0)
+    clear_search(page)
+
+
+def live_upload_pair(out):
+    """IMG_x.JPG + IMG_x.MOV as an iPhone exports a Live Photo, or None without ffmpeg."""
+    import shutil
+    import subprocess
+    ffmpeg = next((c for c in (shutil.which("ffmpeg"), r"C:\ffmpeg\bin\ffmpeg.exe") if c and os.path.isfile(c)), None)
+    if not ffmpeg:
+        return None
+    mov = os.path.join(out, "E2E_LIVE.MOV")
+    jpg = os.path.join(out, "E2E_LIVE.JPG")
+    subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=duration=1.5:size=320x240:rate=30",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-c:a", "aac", "-shortest", "-movflags", "+faststart", mov], check=True)
+    subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-ss", "0.7", "-i", mov, "-frames:v", "1", "-q:v", "3", jpg], check=True)
+    return jpg, mov
+
+
+def selection_and_mutations(s, base):
+    page = s.page
+    page.click("#select-btn")
+    tiles = page.locator(PHOTO_TILE)
+    for i in (0, 1, 2):
+        tiles.nth(i).click()
+    expect(page.locator("#sel-count")).to_have_text("3 selected")
+    s.shot("09-selection")
+    page.click("#sel-move")
+    dialog = page.locator("dialog[open]")
+    expect(dialog).to_be_visible()
+    dialog.locator(".folder-picker button", has_text="Family").first.click()
+    s.shot("10-move-dialog")
+    dialog.locator("button", has_text="Move here").click()
+    expect(page.locator(".toast.success")).to_be_visible()
+    s.step("moved 3 items to Family")
+    # Upload a new photo through the real file input.
+    path = os.path.join(s.out, "e2e-upload.jpg")
+    with open(path, "wb") as handle:
+        handle.write(synthetic_jpeg())
+    before = int(re.sub(r"\D", "", page.locator(".count[data-count='__ALL__']").inner_text()) or 0)
+    page.set_input_files("#file-input", path)
+    expect(page.locator(".uploads")).to_be_visible()
+    expect(page.locator(".uploads li.done")).to_have_count(1, timeout=30000)
+    s.shot("11-upload")
+    expect(page.locator(".count[data-count='__ALL__']")).not_to_have_text(str(before), timeout=10000)
+    s.step("uploaded and encrypted a new photo")
+    pair = live_upload_pair(s.out)
+    if pair:
+        expect(page.locator(".uploads")).to_have_count(0, timeout=10000)
+        search_for(page, "E2E_LIVE")
+        existing = page.locator(PHOTO_TILE).count()   # earlier browsers in a --browser both run share the vault
+        clear_search(page)
+        page.set_input_files("#file-input", list(pair))
+        expect(page.locator(".uploads li")).to_have_count(1)
+        expect(page.locator(".uploads li .live-chip")).to_have_count(1)
+        expect(page.locator(".uploads li.done")).to_have_count(1, timeout=30000)
+        search_for(page, "E2E_LIVE")
+        tiles = page.locator(PHOTO_TILE)
+        assert tiles.count() == existing + 1, f"live upload added {tiles.count() - existing} tiles"
+        expect(tiles.locator(".live")).to_have_count(existing + 1)
+        clear_search(page)
+        s.step("uploaded E2E_LIVE.JPG + E2E_LIVE.MOV together: paired into one Live Photo")
+    # Folder lifecycle.
+    open_drawer(page)
+    page.click("#new-folder-btn")
+    dialog = page.locator("dialog[open]")
+    dialog.locator("input.input").first.fill("E2E Album")
+    dialog.locator("button", has_text="Create").click()
+    expect(page.locator("#view-title")).to_have_text("E2E Album")
+    s.step("created folder 'E2E Album'")
+    open_drawer(page)
+    row = page.locator(".tree-row", has_text="E2E Album")
+    row.hover()
+    row.locator(".row-menu").click()
+    page.locator(".menu button", has_text="Rename").click()
+    dialog = page.locator("dialog[open]")
+    dialog.locator("input.input").fill("E2E Album Renamed")
+    dialog.locator("button", has_text="Rename").click()
+    expect(page.locator("#view-title")).to_have_text("E2E Album Renamed")
+    open_drawer(page)
+    row = page.locator(".tree-row", has_text="E2E Album Renamed")
+    row.hover()
+    row.locator(".row-menu").click()
+    page.locator(".menu button", has_text="Delete folder").click()
+    dialog = page.locator("dialog[open]")
+    s.shot("12-delete-folder")
+    dialog.locator("button", has_text="Delete folder").click()
+    expect(page.locator("#view-title")).to_have_text("All media")
+    s.step("renamed and deleted the folder (items kept)")
+
+
+def open_drawer(page):
+    """On phone layouts the sidebar is a drawer; open it unless it already is."""
+    if page.evaluate("innerWidth <= 760") and not page.evaluate("document.body.classList.contains('drawer-open')"):
+        page.click("#menu-btn")
+        page.wait_for_timeout(350)
+
+
+def open_settings(page):
+    open_drawer(page)
+    page.click("#settings-btn")
+
+
+def settings(s, run_duplicates):
+    page = s.page
+    open_settings(page)
+    dialog = page.locator("dialog[open]")
+    expect(dialog.locator(".stat").first).to_be_visible(timeout=15000)
+    badge = dialog.locator(".badge", has_text=re.compile("Post-quantum hybrid|Classical"))
+    expect(badge).to_be_visible(timeout=10000)
+    s.shot("13-settings-overview")
+    s.step(f"settings overview shows stats and connection badge '{badge.inner_text()}'")
+    dialog.locator(".nav-item", has_text="Maintenance").click()
+    dialog.locator("button", has_text="Run integrity scan").click()
+    expect(dialog.locator(".badge", has_text="Healthy")).to_be_visible(timeout=60000)
+    s.step("integrity scan: healthy")
+    if run_duplicates:
+        dialog.locator("button", has_text="Find duplicates").click()
+        expect(dialog.locator(".badge", has_text=re.compile("duplicates|group"))).to_be_visible(timeout=180000)
+        s.step(f"duplicates scan: {dialog.locator('.badge').last.inner_text()}")
+    s.shot("14-settings-maintenance")
+    dialog.locator(".nav-item", has_text="Security").click()
+    s.shot("15-settings-security")
+    dialog.locator(".nav-item", has_text="Appearance").click()
+    dialog.locator(".chip", has_text="Light").click()
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    page.wait_for_timeout(500)
+    s.shot("16-gallery-light")
+    open_settings(page)
+    dialog = page.locator("dialog[open]")
+    dialog.locator(".nav-item", has_text="Appearance").click()
+    dialog.locator(".chip", has_text="Dark").click()
+    page.keyboard.press("Escape")
+    s.step("theme switched to light and back")
+
+
+def lock(s):
+    page = s.page
+    open_drawer(page)
+    page.click("#lock-btn")
+    expect(page.locator("#lock-screen")).to_be_visible(timeout=15000)
+    expect(page.locator("#login-notice")).to_be_visible(timeout=15000)
+    assert page.locator(".tile").count() == 0, "gallery content survived the lock"
+    s.step("locked; page reloaded, keys and decrypted media dropped")
+    s.shot("17-locked")
+
+
+def run(browser_name, base, password, out, mutations):
+    results = {}
+    with sync_playwright() as pw:
+        if browser_name == "edge":
+            browser = pw.chromium.launch(channel="msedge", headless=True)
+            context = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=1,
+                                          ignore_https_errors=True, color_scheme="dark")
+            mobile = False
+        else:
+            browser = pw.webkit.launch(headless=True)
+            device = dict(pw.devices["iPhone 14 Pro"])
+            device.pop("default_browser_type", None)
+            context = browser.new_context(**device, ignore_https_errors=True, color_scheme="dark")
+            mobile = True
+        page = context.new_page()
+        s = Session(page, browser_name, out, password)
+        started = time.time()
+        try:
+            sign_in(s, base, password)
+            browse(s)
+            viewer(s, mobile)
+            live_photos(s)
+            if mutations:
+                selection_and_mutations(s, base)
+            settings(s, run_duplicates=not mobile)
+            lock(s)
+            ok = not s.problems
+        except (AssertionError, PlaywrightError) as exc:
+            s.problems.append(f"FAILED: {type(exc).__name__}: {str(exc).splitlines()[0][:300]}")
+            try:
+                s.shot("zz-failure")
+            except PlaywrightError:
+                pass
+            ok = False
+        if not s.ciphertext_responses:
+            s.problems.append("no ciphertext responses were observed")
+            ok = False
+        s.steps.append(f"zero-knowledge check: {s.requests} requests, {s.ciphertext_responses} ciphertext responses, "
+                       "no password and no plaintext media on the wire")
+        results = {"browser": browser_name, "ok": ok and not s.problems, "seconds": round(time.time() - started, 1),
+                   "steps": s.steps, "problems": s.problems}
+        context.close()
+        browser.close()
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--base-url", required=True)
+    parser.add_argument("--password", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--browser", choices=["edge", "webkit", "both"], default="both")
+    parser.add_argument("--skip-mutations", action="store_true")
+    args = parser.parse_args()
+    os.makedirs(args.out, exist_ok=True)
+    report = []
+    for name in (["edge", "webkit"] if args.browser == "both" else [args.browser]):
+        print(f"== {name}", flush=True)
+        report.append(run(name, args.base_url.rstrip("/"), args.password, args.out, not args.skip_mutations))
+    with open(os.path.join(args.out, "e2e-report.json"), "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2)
+    for entry in report:
+        print(f"{entry['browser']}: {'PASS' if entry['ok'] else 'FAIL'} in {entry['seconds']}s")
+        for problem in entry["problems"]:
+            print(f"   ! {problem}")
+    sys.exit(0 if all(entry["ok"] for entry in report) else 1)
+
+
+if __name__ == "__main__":
+    main()

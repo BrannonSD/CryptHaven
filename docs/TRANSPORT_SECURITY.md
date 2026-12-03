@@ -71,8 +71,10 @@ The packaged EXE also accepts `--self-test --self-test-report <file.json>`. This
 - **Python 3.15+:**
 
   ```python
-  import ssl, socket
-  ctx = ssl.create_default_context(cafile="vault_cert.pem")
+  import os, ssl, socket
+  # Since v0.3.3 the certificate lives in %APPDATA%\CryptHaven\tls, not in the vault folder.
+  cert = os.path.join(os.environ["APPDATA"], "CryptHaven", "tls", "server_cert.pem")
+  ctx = ssl.create_default_context(cafile=cert)
   with ctx.wrap_socket(socket.create_connection(("127.0.0.1", 8443)), server_hostname="127.0.0.1") as s:
       print(s.version(), s.group())
   ```
@@ -90,9 +92,9 @@ The packaged EXE also accepts `--self-test --self-test-report <file.json>`. This
 - **Fallback key exchange:** X25519, P-256 and P-384 in `hybrid` and `compat` modes, plus TLS 1.2 ECDHE in `compat`.
 - **The port 8080 listener:** plain HTTP that only redirects to HTTPS and serves no vault data. HSTS then keeps browsers on HTTPS.
 - **Symmetric TLS record protection:** AES-256-GCM, ChaCha20-Poly1305 or AES-128-GCM, as negotiated by the client. Observed clients negotiated `TLS_AES_256_GCM_SHA384`.
-- **Vault at rest:** AES-256-GCM with an Argon2id-derived key. This is symmetric and password-based, and is unchanged by this release.
+- **Vault at rest:** AES-256-GCM with an Argon2id-derived key. This is symmetric and password-based. The format is unchanged by this release, and encryption and decryption now happen in the browser (see [ZERO_KNOWLEDGE.md](ZERO_KNOWLEDGE.md)).
 - **Google Drive backup:** copies ciphertext into the local Google Drive for desktop folder. The upload to Google uses Google's client, not CryptHaven's TLS.
-- **The separate OpenSSL inside `cryptography`:** the `cryptography` package (50.0.2) bundles OpenSSL 4.0.3. CryptHaven uses it for certificate generation and vault AES-GCM, not for the TLS listener.
+- **The separate OpenSSL inside `cryptography`:** the `cryptography` package (50.0.2) bundles OpenSSL 4.0.3. The server uses it to generate the certificate and to encrypt the certificate's private key at rest. It is not used for the TLS listener, and the request handler never uses it for vault data. The Python reference implementation of the vault format, used by tests and tools, also relies on it.
 
 ## Build provenance
 

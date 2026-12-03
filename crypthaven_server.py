@@ -12,7 +12,6 @@ import threading
 import webbrowser
 import urllib.parse
 import datetime
-import mimetypes
 import ssl
 import socket
 import subprocess
@@ -20,9 +19,10 @@ import argparse
 import ipaddress
 import tempfile
 import re
-from collections import defaultdict
+import warnings
+from collections import defaultdict, OrderedDict
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageOps
 import pillow_heif
 import pystray
 
@@ -56,6 +56,24 @@ MAX_LOGIN_BODY_BYTES = 16 * 1024
 MIN_PASSWORD_LENGTH = 12
 SESSION_ABSOLUTE_TIMEOUT_SECONDS = 8 * 60 * 60
 MAX_CONCURRENT_KDF_OPERATIONS = 1
+REQUEST_IDLE_TIMEOUT_SECONDS = 30
+TLS_HANDSHAKE_TIMEOUT_SECONDS = 10
+MAX_CONCURRENT_CONNECTIONS = 128
+MAX_ACTIVE_SESSIONS = 64
+MAX_FILENAME_LENGTH = 255
+MAX_FOLDER_SEGMENT_LENGTH = 120
+MAX_FOLDER_PATH_LENGTH = 512
+MAX_BULK_IDS = 20000
+# Images above this pixel count are never fully decoded on the server.
+MEDIA_DECODE_MAX_PIXELS = 120_000_000
+THUMBNAIL_EDGE = 400
+PREVIEW_MAX_EDGE = 2560
+CONVERTED_MAX_EDGE = 8192
+PREVIEW_CACHE_BYTES = 96 * 1024 * 1024
+PLAINTEXT_CACHE_MAX_BYTES = 320 * 1024 * 1024
+# Hard ceiling for Pillow itself; CryptHaven applies its own, lower decode budget.
+Image.MAX_IMAGE_PIXELS = MEDIA_DECODE_MAX_PIXELS * 4
+warnings.simplefilter("error", Image.DecompressionBombWarning)
 
 # ── Encryption Constants (v2 — AES-256-GCM) ───────────────────────────────
 VAULT_FORMAT_VERSION = 3
@@ -121,15 +139,16 @@ SINGLE_INSTANCE_SOCKET = None
 def show_already_running_popup():
     """Display a popup notification when another instance is already active."""
     msg = (
-        "CryptHaven is already running!\n\n"
-        "Please check your system tray (near the clock) for the blue lock icon 🔒 to access the web gallery or manage settings."
+        "CryptHaven is already running.\n\n"
+        "Use the CryptHaven icon in the notification area, near the clock, to open the gallery, "
+        "copy the phone link or switch vaults."
     )
-    title = "CryptHaven Already Running"
+    title = "CryptHaven"
 
     if sys.platform == 'win32':
         import ctypes
-        # MB_OK (0x0) | MB_ICONWARNING (0x30) | MB_SYSTEMMODAL (0x1000)
-        ctypes.windll.user32.MessageBoxW(0, msg, title, 0x30 | 0x1000)
+        # MB_OK (0x0) | MB_ICONINFORMATION (0x40) | MB_SYSTEMMODAL (0x1000)
+        ctypes.windll.user32.MessageBoxW(0, msg, title, 0x40 | 0x1000)
     else:
         try:
             import tkinter as tk
@@ -174,24 +193,53 @@ DEK_PATH = ""
 KEY_ENVELOPE_PATH = ""
 CERT_PATH = ""
 KEY_PATH = ""
+KEY_SECRET_PATH = ""
+TLS_STORE_DIR = ""
+LEGACY_CERT_PATH = ""
+LEGACY_KEY_PATH = ""
 MIGRATION_JOURNAL_PATH = ""
+AUTH_PATH = ""
+RECOVERY_DIR = ""
 
 
 def set_vault_folder(folder_path: str):
     """Dynamically set the active vault folder and resolve associated paths."""
-    global VAULT_FOLDER, DATA_DIR, SALT_PATH, INDEX_PATH, CERT_PATH, KEY_PATH, DEK_PATH
-    global KEY_ENVELOPE_PATH, MIGRATION_JOURNAL_PATH
+    global VAULT_FOLDER, DATA_DIR, SALT_PATH, INDEX_PATH, DEK_PATH
+    global KEY_ENVELOPE_PATH, MIGRATION_JOURNAL_PATH, LEGACY_CERT_PATH, LEGACY_KEY_PATH, AUTH_PATH, RECOVERY_DIR
     VAULT_FOLDER = os.path.abspath(folder_path)
     DATA_DIR = os.path.join(VAULT_FOLDER, "data")
     SALT_PATH = os.path.join(VAULT_FOLDER, "vault_salt.bin")
     INDEX_PATH = os.path.join(VAULT_FOLDER, "vault_index.json")
     DEK_PATH = os.path.join(VAULT_FOLDER, "vault_dek.bin")
     KEY_ENVELOPE_PATH = os.path.join(VAULT_FOLDER, "vault_key_envelope.json")
-    CERT_PATH = os.path.join(VAULT_FOLDER, "vault_cert.pem")
-    KEY_PATH = os.path.join(VAULT_FOLDER, "vault_key.pem")
+    # Pre-0.3.3 builds kept the TLS certificate and an unencrypted private key
+    # here; they are imported into the per-user TLS store and then removed.
+    LEGACY_CERT_PATH = os.path.join(VAULT_FOLDER, "vault_cert.pem")
+    LEGACY_KEY_PATH = os.path.join(VAULT_FOLDER, "vault_key.pem")
+    if not TLS_STORE_DIR:
+        configure_tls_store()
     MIGRATION_JOURNAL_PATH = os.path.join(VAULT_FOLDER, "vault_migration.json")
+    AUTH_PATH = os.path.join(VAULT_FOLDER, "vault_auth.json")
+    RECOVERY_DIR = os.path.join(VAULT_FOLDER, "vault_recovery")
+    REWRITE_STATE["token"] = None
+    start_header_scan()
     os.makedirs(DATA_DIR, exist_ok=True)
     recover_interrupted_migration()
+
+
+def _retry_sharing_violation(operation, *args, attempts: int = 12):
+    """Retry a replace/remove that Windows refused because another handle (an
+    antivirus scanner, a backup tool, or a short header read) briefly has the
+    file open. Gives up after about two seconds."""
+    delay = 0.01
+    for attempt in range(attempts):
+        try:
+            return operation(*args)
+        except PermissionError:
+            if sys.platform != 'win32' or attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.4)
 
 
 def atomic_write(path: str, data: bytes, mode: int | None = None):
@@ -206,7 +254,7 @@ def atomic_write(path: str, data: bytes, mode: int | None = None):
             os.fsync(temp_file.fileno())
         if mode is not None:
             os.chmod(temp_path, mode)
-        os.replace(temp_path, path)
+        _retry_sharing_violation(os.replace, temp_path, path)
     except Exception:
         try:
             os.remove(temp_path)
@@ -411,274 +459,62 @@ def remove_from_vault_history(folder_path: str):
         save_vault_history(history)
 
 
-def launch_vault_selector_ui() -> str:
-    """Open Tkinter Vault Selector GUI for choosing or initializing a vault folder."""
+def load_launcher_options() -> dict:
+    """Toggles the user last chose in the launcher (environment variables give the defaults)."""
+    options = {"allow_downloads": ALLOW_DOWNLOADS, "allow_shutdown": ENABLE_REMOTE_SHUTDOWN}
     try:
-        import tkinter as tk
-        from tkinter import filedialog, messagebox
-    except ImportError:
-        print("Tkinter GUI not available. Falling back to default vault location.")
+        with open(get_config_path(), "r", encoding="utf-8") as handle:
+            saved = json.load(handle).get("launcher", {})
+        for key in options:
+            if isinstance(saved.get(key), bool):
+                options[key] = saved[key]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return options
+
+
+def save_launcher_options(options: dict):
+    cfg_path = get_config_path()
+    try:
+        data = {}
+        if os.path.exists(cfg_path):
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except ValueError:
+                data = {}
+        data["launcher"] = {key: bool(options.get(key)) for key in ("allow_downloads", "allow_shutdown")}
+        with open(cfg_path, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, indent=2)
+    except OSError as exc:
+        print(f"Failed to save launcher options: {exc}")
+
+
+def launch_vault_selector_ui() -> str:
+    """Show the vault picker (crypthaven_launcher) and apply the chosen options."""
+    global ALLOW_DOWNLOADS, ENABLE_REMOTE_SHUTDOWN
+    try:
+        import crypthaven_launcher
+    except ImportError as exc:
+        print(f"Launcher UI not available ({exc}). Falling back to the default vault location.")
         default_dir = default_vault_dir()
         initialize_vault_folder(default_dir)
         return default_dir
 
-    selected_path = {"val": None}
-
-    root = tk.Tk()
-    root.title(f"CryptHaven — Vault Launcher ({VERSION})")
-    root.geometry("640x480")
-    root.minsize(580, 420)
-    root.configure(bg="#0f172a")
-
-    if os.path.exists("app_icon.ico"):
-        try:
-            root.iconbitmap("app_icon.ico")
-        except Exception:
-            pass
-
-    # Center window on screen and bring to front
-    root.update_idletasks()
-    width = root.winfo_width()
-    height = root.winfo_height()
-    x = (root.winfo_screenwidth() // 2) - (width // 2)
-    y = (root.winfo_screenheight() // 2) - (height // 2)
-    root.geometry(f"+{x}+{y}")
-    root.lift()
-    root.attributes('-topmost', True)
-    root.after_idle(root.attributes, '-topmost', False)
-
-    # Header Frame
-    header_frame = tk.Frame(root, bg="#0f172a", pady=15, padx=20)
-    header_frame.pack(fill="x")
-
-    title_label = tk.Label(
-        header_frame,
-        text=f"🛡️ CryptHaven Vault Launcher ({VERSION})",
-        font=("Segoe UI", 16, "bold"),
-        fg="#38bdf8",
-        bg="#0f172a"
+    choice = crypthaven_launcher.choose_vault(
+        version=VERSION,
+        history=load_vault_history(),
+        state_fn=vault_metadata_state,
+        brand_mark=draw_brand_mark,
+        initialize=initialize_vault_folder,
+        remove_from_history=remove_from_vault_history,
+        options=load_launcher_options(),
+        save_options=save_launcher_options,
     )
-    title_label.pack(anchor="w")
-
-    subtitle_label = tk.Label(
-        header_frame,
-        text="Select an existing media vault or transform a folder into a vault",
-        font=("Segoe UI", 9),
-        fg="#94a3b8",
-        bg="#0f172a"
-    )
-    subtitle_label.pack(anchor="w", pady=(2, 0))
-
-    # Content Frame
-    content_frame = tk.Frame(root, bg="#0f172a", padx=20)
-    content_frame.pack(fill="both", expand=True)
-
-    history_label = tk.Label(
-        content_frame,
-        text="Recent Vaults",
-        font=("Segoe UI", 11, "bold"),
-        fg="#f8fafc",
-        bg="#0f172a"
-    )
-    history_label.pack(anchor="w", pady=(5, 5))
-
-    list_frame = tk.Frame(content_frame, bg="#1e293b", bd=1, relief="solid")
-    list_frame.pack(fill="both", expand=True, pady=(0, 10))
-
-    scrollbar = tk.Scrollbar(list_frame)
-    scrollbar.pack(side="right", fill="y")
-
-    vault_listbox = tk.Listbox(
-        list_frame,
-        bg="#1e293b",
-        fg="#f8fafc",
-        selectbackground="#0284c7",
-        selectforeground="#ffffff",
-        font=("Consolas", 10),
-        bd=0,
-        highlightthickness=0,
-        yscrollcommand=scrollbar.set
-    )
-    vault_listbox.pack(side="left", fill="both", expand=True, padx=5, pady=5)
-    scrollbar.config(command=vault_listbox.yview)
-
-    history = load_vault_history()
-
-    def refresh_history():
-        vault_listbox.delete(0, tk.END)
-        for item in history:
-            status = "✓ [Vault]" if is_valid_vault(item) else "📁 [Folder]"
-            vault_listbox.insert(tk.END, f"{status} {item}")
-
-    refresh_history()
-    if history:
-        vault_listbox.selection_set(0)
-
-    download_var = tk.BooleanVar(value=ALLOW_DOWNLOADS)
-    chk_download = tk.Checkbutton(
-        content_frame,
-        text="💾 Allow Media Saving, Downloading & Direct Export (Disabled by default)",
-        variable=download_var,
-        font=("Segoe UI", 9),
-        bg="#0f172a",
-        fg="#cbd5e1",
-        selectcolor="#1e293b",
-        activebackground="#0f172a",
-        activeforeground="#38bdf8",
-        cursor="hand2"
-    )
-    chk_download.pack(anchor="w", pady=(0, 2))
-
-    shutdown_var = tk.BooleanVar(value=ENABLE_REMOTE_SHUTDOWN)
-    chk_shutdown = tk.Checkbutton(
-        content_frame,
-        text="🔴 Enable Remote PC Shutdown button in Web UI",
-        variable=shutdown_var,
-        font=("Segoe UI", 9),
-        bg="#0f172a",
-        fg="#cbd5e1",
-        selectcolor="#1e293b",
-        activebackground="#0f172a",
-        activeforeground="#38bdf8",
-        cursor="hand2"
-    )
-    chk_shutdown.pack(anchor="w", pady=(0, 5))
-
-    def finish_launch(path):
-        global ENABLE_REMOTE_SHUTDOWN, ALLOW_DOWNLOADS
-        ALLOW_DOWNLOADS = download_var.get()
-        ENABLE_REMOTE_SHUTDOWN = shutdown_var.get()
-        selected_path["val"] = path
-        root.destroy()
-
-    # Actions Frame
-    btn_frame = tk.Frame(root, bg="#0f172a", padx=20, pady=15)
-    btn_frame.pack(fill="x")
-
-    def on_launch_selected():
-        sel = vault_listbox.curselection()
-        if not sel:
-            messagebox.showwarning("No Selection", "Please select a vault folder from the list or browse for one.", parent=root)
-            return
-        idx = sel[0]
-        path = history[idx]
-        if not os.path.exists(path):
-            messagebox.showerror("Path Not Found", f"The folder does not exist:\n{path}", parent=root)
-            return
-        if not is_valid_vault(path):
-            ans = messagebox.askyesno(
-                "Initialize Vault?",
-                f"The folder:\n{path}\nis not initialized as a CryptHaven vault yet.\n\nDo you want to set it up as a new vault?",
-                parent=root
-            )
-            if not ans:
-                return
-            initialize_vault_folder(path)
-        finish_launch(path)
-
-    def on_browse_open():
-        folder = filedialog.askdirectory(title="Select Vault Folder", parent=root)
-        if folder:
-            folder = os.path.abspath(folder)
-            if not is_valid_vault(folder):
-                ans = messagebox.askyesno(
-                    "Initialize New Vault?",
-                    f"The selected folder:\n{folder}\nis not a CryptHaven vault yet.\n\nWould you like to transform it into a vault?",
-                    parent=root
-                )
-                if not ans:
-                    return
-                initialize_vault_folder(folder)
-            finish_launch(folder)
-
-    def on_browse_create():
-        folder = filedialog.askdirectory(title="Select Folder to Transform into Vault", parent=root)
-        if folder:
-            folder = os.path.abspath(folder)
-            initialize_vault_folder(folder)
-            finish_launch(folder)
-
-    def on_remove_history():
-        sel = vault_listbox.curselection()
-        if not sel:
-            return
-        idx = sel[0]
-        path = history[idx]
-        remove_from_vault_history(path)
-        del history[idx]
-        refresh_history()
-
-    vault_listbox.bind("<Double-Button-1>", lambda event: on_launch_selected())
-    vault_listbox.bind("<Return>", lambda event: on_launch_selected())
-
-    btn_open = tk.Button(
-        btn_frame,
-        text="📁 Open Vault...",
-        command=on_browse_open,
-        font=("Segoe UI", 10),
-        bg="#334155",
-        fg="#ffffff",
-        activebackground="#475569",
-        activeforeground="#ffffff",
-        bd=0,
-        padx=12,
-        pady=6,
-        cursor="hand2"
-    )
-    btn_open.pack(side="left", padx=(0, 8))
-
-    btn_create = tk.Button(
-        btn_frame,
-        text="➕ Create / Transform...",
-        command=on_browse_create,
-        font=("Segoe UI", 10),
-        bg="#334155",
-        fg="#ffffff",
-        activebackground="#475569",
-        activeforeground="#ffffff",
-        bd=0,
-        padx=12,
-        pady=6,
-        cursor="hand2"
-    )
-    btn_create.pack(side="left", padx=(0, 8))
-
-    btn_remove = tk.Button(
-        btn_frame,
-        text="🗑️ Remove",
-        command=on_remove_history,
-        font=("Segoe UI", 10),
-        bg="#475569",
-        fg="#cbd5e1",
-        activebackground="#64748b",
-        activeforeground="#ffffff",
-        bd=0,
-        padx=10,
-        pady=6,
-        cursor="hand2"
-    )
-    btn_remove.pack(side="left", padx=(0, 8))
-
-    btn_launch = tk.Button(
-        btn_frame,
-        text="🚀 Launch Vault",
-        command=on_launch_selected,
-        font=("Segoe UI", 10, "bold"),
-        bg="#0284c7",
-        fg="#ffffff",
-        activebackground="#0369a1",
-        activeforeground="#ffffff",
-        bd=0,
-        padx=16,
-        pady=6,
-        cursor="hand2"
-    )
-    btn_launch.pack(side="right")
-
-    root.protocol("WM_DELETE_WINDOW", lambda: root.destroy())
-    root.mainloop()
-
-    return selected_path["val"]
+    if not choice:
+        return None
+    path, ALLOW_DOWNLOADS, ENABLE_REMOTE_SHUTDOWN = choice
+    return path
 
 # ── Runtime State ──────────────────────────────────────────────────────────
 ACTIVE_SESSIONS = {}
@@ -701,15 +537,101 @@ SERVER_HTTP_LISTENERS = []
 SERVER_HTTPS_LISTENERS = []
 
 
-def tls_certificate_is_current() -> bool:
-    """Validate that the generated certificate/key cover every active LAN listener."""
-    if not (os.path.isfile(CERT_PATH) and os.path.isfile(KEY_PATH)):
-        return False
+def configure_tls_store(directory: str | None = None):
+    """Select the per-user directory that holds the server certificate and key."""
+    global TLS_STORE_DIR, CERT_PATH, KEY_PATH, KEY_SECRET_PATH, _TLS_KEY_PASSPHRASE
+    if directory is None:
+        override = os.environ.get('CRYPTHAVEN_TLS_DIR')
+        directory = os.path.abspath(override) if override else os.path.join(
+            os.path.dirname(get_config_path()), "tls"
+        )
+    os.makedirs(directory, exist_ok=True)
+    TLS_STORE_DIR = directory
+    CERT_PATH = os.path.join(directory, "server_cert.pem")
+    KEY_PATH = os.path.join(directory, "server_key.pem")
+    KEY_SECRET_PATH = os.path.join(directory, "server_key.secret")
+    _TLS_KEY_PASSPHRASE = None
+
+
+_TLS_KEY_PASSPHRASE = None
+_DPAPI_ENTROPY = b"CryptHaven TLS server key v1"
+
+
+def _dpapi(data: bytes, protect: bool) -> bytes:
+    """Protect/unprotect bytes for the current Windows user (CryptProtectData)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+    def blob(value: bytes):
+        buffer = ctypes.create_string_buffer(value, len(value))
+        return DATA_BLOB(len(value), ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char))), buffer
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    data_in, data_buffer = blob(data)
+    entropy, entropy_buffer = blob(_DPAPI_ENTROPY)
+    data_out = DATA_BLOB()
+    if protect:
+        function = crypt32.CryptProtectData
+        function.argtypes = [ctypes.POINTER(DATA_BLOB), wintypes.LPCWSTR, ctypes.POINTER(DATA_BLOB),
+                             ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+        ok = function(ctypes.byref(data_in), "CryptHaven TLS", ctypes.byref(entropy), None, None, 0x1,
+                      ctypes.byref(data_out))
+    else:
+        function = crypt32.CryptUnprotectData
+        function.argtypes = [ctypes.POINTER(DATA_BLOB), ctypes.c_void_p, ctypes.POINTER(DATA_BLOB),
+                             ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(DATA_BLOB)]
+        ok = function(ctypes.byref(data_in), None, ctypes.byref(entropy), None, None, 0x1,
+                      ctypes.byref(data_out))
+    if not ok:
+        raise OSError(f"DPAPI {'protect' if protect else 'unprotect'} failed ({ctypes.get_last_error()})")
     try:
-        with open(CERT_PATH, 'rb') as cert_file:
-            certificate = x509.load_pem_x509_certificate(cert_file.read())
-        with open(KEY_PATH, 'rb') as key_file:
-            private_key = serialization.load_pem_private_key(key_file.read(), password=None)
+        return ctypes.string_at(data_out.pbData, data_out.cbData)
+    finally:
+        kernel32.LocalFree(ctypes.cast(data_out.pbData, ctypes.c_void_p))
+        del data_buffer, entropy_buffer
+
+
+def tls_key_passphrase(create: bool = True) -> bytes | None:
+    """Passphrase that encrypts the TLS private key, protected by DPAPI on Windows."""
+    global _TLS_KEY_PASSPHRASE
+    if _TLS_KEY_PASSPHRASE:
+        return _TLS_KEY_PASSPHRASE
+    if not TLS_STORE_DIR:
+        configure_tls_store()
+    if os.path.isfile(KEY_SECRET_PATH):
+        with open(KEY_SECRET_PATH, 'rb') as secret_file:
+            stored = secret_file.read()
+        try:
+            passphrase = _dpapi(stored, protect=False) if sys.platform == 'win32' else stored
+        except OSError:
+            if not create:
+                return None
+            passphrase = None
+        if passphrase:
+            _TLS_KEY_PASSPHRASE = passphrase
+            return passphrase
+    if not create:
+        return None
+    passphrase = base64.urlsafe_b64encode(secrets.token_bytes(32))
+    stored = _dpapi(passphrase, protect=True) if sys.platform == 'win32' else passphrase
+    atomic_write(KEY_SECRET_PATH, stored, mode=0o600)
+    for stale in (CERT_PATH, KEY_PATH):
+        if os.path.exists(stale):
+            os.remove(stale)
+    _TLS_KEY_PASSPHRASE = passphrase
+    return passphrase
+
+
+def _certificate_pair_covers_listeners(cert_bytes: bytes, key_bytes: bytes, key_password) -> bool:
+    try:
+        certificate = x509.load_pem_x509_certificate(cert_bytes)
+        private_key = serialization.load_pem_private_key(key_bytes, password=key_password)
         certificate_key = certificate.public_key().public_bytes(
             serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
         )
@@ -731,7 +653,54 @@ def tls_certificate_is_current() -> bool:
         return False
 
 
-def build_self_signed_certificate_pair(common_name: str, lan_ips) -> tuple[bytes, bytes]:
+def tls_certificate_is_current() -> bool:
+    """Validate that the stored certificate/encrypted key cover every active LAN listener."""
+    if not TLS_STORE_DIR:
+        configure_tls_store()
+    if not (os.path.isfile(CERT_PATH) and os.path.isfile(KEY_PATH)):
+        return False
+    passphrase = tls_key_passphrase(create=False)
+    if passphrase is None:
+        return False
+    try:
+        with open(CERT_PATH, 'rb') as cert_file, open(KEY_PATH, 'rb') as key_file:
+            return _certificate_pair_covers_listeners(cert_file.read(), key_file.read(), passphrase)
+    except OSError:
+        return False
+
+
+def _import_legacy_vault_certificate() -> bool:
+    """Move a pre-0.3.3 certificate out of the vault folder, encrypting its key."""
+    if not (LEGACY_CERT_PATH and os.path.isfile(LEGACY_CERT_PATH) and os.path.isfile(LEGACY_KEY_PATH)):
+        return False
+    try:
+        with open(LEGACY_CERT_PATH, 'rb') as cert_file, open(LEGACY_KEY_PATH, 'rb') as key_file:
+            cert_bytes, key_bytes = cert_file.read(), key_file.read()
+        if not _certificate_pair_covers_listeners(cert_bytes, key_bytes, None):
+            return False
+        private_key = serialization.load_pem_private_key(key_bytes, password=None)
+        encrypted_key = private_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.BestAvailableEncryption(tls_key_passphrase()),
+        )
+        atomic_write(KEY_PATH, encrypted_key, mode=0o600)
+        atomic_write(CERT_PATH, cert_bytes, mode=0o644)
+        print("🔒 Moved the existing TLS certificate out of the vault folder; its key is now encrypted.")
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _remove_legacy_vault_certificate():
+    for legacy in (LEGACY_KEY_PATH, LEGACY_CERT_PATH):
+        if legacy and os.path.isfile(legacy):
+            try:
+                os.remove(legacy)
+            except OSError as exc:
+                print(f"TLS cleanup notice: could not remove {os.path.basename(legacy)}: {exc}")
+
+
+def build_self_signed_certificate_pair(common_name: str, lan_ips, key_password: bytes | None = None) -> tuple[bytes, bytes]:
     """Return (private_key_pem, certificate_pem) for a 2048-bit RSA self-signed TLS certificate."""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     subject = issuer = x509.Name([
@@ -763,22 +732,33 @@ def build_self_signed_certificate_pair(common_name: str, lan_ips) -> tuple[bytes
 
     private_key_bytes = key.private_bytes(
         encoding=serialization.Encoding.PEM,
-        format=serialization.PrivateFormat.TraditionalOpenSSL,
-        encryption_algorithm=serialization.NoEncryption(),
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=(serialization.BestAvailableEncryption(key_password)
+                              if key_password else serialization.NoEncryption()),
     )
     return private_key_bytes, cert.public_bytes(serialization.Encoding.PEM)
 
 
 def generate_self_signed_ssl_certificate():
-    """Auto-generate 2048-bit RSA Self-Signed TLS Certificate for 100% Encrypted Local HTTPS."""
-    if tls_certificate_is_current():
+    """Ensure a current self-signed RSA-2048 certificate in the per-user TLS store.
+
+    The private key is stored encrypted (PKCS#8) under a random passphrase that
+    Windows DPAPI binds to the current user, never beside the portable vault.
+    """
+    if not TLS_STORE_DIR:
+        configure_tls_store()
+    if tls_certificate_is_current() or (_import_legacy_vault_certificate() and tls_certificate_is_current()):
+        _remove_legacy_vault_certificate()
         return True
 
     try:
-        private_key_bytes, certificate_bytes = build_self_signed_certificate_pair(LOCAL_IP, LAN_IPS)
+        private_key_bytes, certificate_bytes = build_self_signed_certificate_pair(
+            LOCAL_IP, LAN_IPS, key_password=tls_key_passphrase()
+        )
         atomic_write(KEY_PATH, private_key_bytes, mode=0o600)
         atomic_write(CERT_PATH, certificate_bytes, mode=0o644)
 
+        _remove_legacy_vault_certificate()
         print("🔒 Auto-generated 2048-bit RSA Self-Signed TLS Certificate & Key.")
         return True
     except Exception as e:
@@ -856,7 +836,7 @@ def tls_runtime_hybrid_support() -> tuple[bool, str]:
     return True, ""
 
 
-def build_server_tls_context(mode: str, certfile: str, keyfile: str) -> ssl.SSLContext:
+def build_server_tls_context(mode: str, certfile: str, keyfile: str, key_password=None) -> ssl.SSLContext:
     """Create the HTTPS server context for one TLS mode, or raise TLSPolicyError."""
     if mode not in TLS_MODES:
         raise TLSPolicyError(f"Unknown TLS mode {mode!r}.")
@@ -873,7 +853,7 @@ def build_server_tls_context(mode: str, certfile: str, keyfile: str) -> ssl.SSLC
         ctx.minimum_version = ssl.TLSVersion.TLSv1_3
     if hybrid_supported:
         ctx.set_groups(TLS_GROUP_POLICY[mode])
-    ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+    ctx.load_cert_chain(certfile=certfile, keyfile=keyfile, password=key_password)
     return ctx
 
 
@@ -982,7 +962,7 @@ def verify_tls_policy(server_ctx: ssl.SSLContext, mode: str, certificate_pem: st
 def prepare_https_context() -> ssl.SSLContext:
     """Build and self-verify the HTTPS context for TLS_MODE; raise TLSPolicyError if unenforceable."""
     global TLS_POLICY_STATUS
-    ctx = build_server_tls_context(TLS_MODE, CERT_PATH, KEY_PATH)
+    ctx = build_server_tls_context(TLS_MODE, CERT_PATH, KEY_PATH, key_password=tls_key_passphrase())
     with open(CERT_PATH, "rb") as cert_file:
         certificate_pem = cert_file.read()
     report = verify_tls_policy(ctx, TLS_MODE, certificate_pem.decode("ascii"))
@@ -1076,6 +1056,8 @@ def vault_decrypt(data: bytes, dek: bytes, fernet_fallback=None,
         raise ValueError("Encrypted payload is truncated")
     if data[0:1] in (b'\x02', b'\x03'):
         version = data[0]
+        if version == 2 and LEGACY_PAYLOADS_REJECTED:
+            raise ValueError("Legacy v2 payload rejected: this vault is sealed to v3")
         nonce = data[1:1 + NONCE_SIZE]
         ciphertext = data[1 + NONCE_SIZE:]
         aesgcm = AESGCM(dek)
@@ -1085,6 +1067,16 @@ def vault_decrypt(data: bytes, dek: bytes, fernet_fallback=None,
         if fernet_fallback is not None:
             return fernet_fallback.decrypt(data)
         raise ValueError("Legacy Fernet format detected but no fallback key provided")
+
+
+LEGACY_PAYLOADS_REJECTED = False
+_FORMAT_CACHE = None
+
+
+def _locked_payload_version(path: str) -> int:
+    """Header read that never overlaps an index commit or deletion of the same file."""
+    with VAULT_OPERATION_LOCK:
+        return encrypted_payload_version(path)
 
 
 def encrypted_payload_version(path: str) -> int:
@@ -1098,7 +1090,87 @@ def encrypted_payload_version(path: str) -> int:
     return 1
 
 
+_SCAN_LOCK = threading.Lock()
+_SCAN_STATE = {"generation": 0, "thread": None, "legacy": None}
+# Tests that manipulate vault files directly right after unlock run the scan inline.
+VAULT_SCAN_IN_BACKGROUND = True
+
+
 def active_vault_format_version() -> int | None:
+    """Exact ciphertext format of the unlocked vault (waits for the unlock-time scan)."""
+    if ACTIVE_DEK is None and ACTIVE_FERNET is None:
+        return None
+    wait_for_vault_scan()
+    with _SCAN_LOCK:
+        if _FORMAT_CACHE is not None:
+            return _FORMAT_CACHE
+    return _scan_vault_format_version()
+
+
+def vault_format_version_estimate() -> int | None:
+    """Non-blocking format for UI status: exact once the background scan has finished."""
+    if ACTIVE_DEK is None and ACTIVE_FERNET is None:
+        return None
+    if _FORMAT_CACHE is not None:
+        return _FORMAT_CACHE
+    if ACTIVE_FERNET is not None and ACTIVE_DEK is None:
+        return 1
+    if not os.path.exists(KEY_ENVELOPE_PATH):
+        return 2
+    return 3
+
+
+def wait_for_vault_scan(timeout: float | None = None):
+    thread = _SCAN_STATE.get("thread")
+    if thread is not None and thread is not threading.current_thread():
+        thread.join(timeout)
+
+
+def cached_legacy_payloads() -> list:
+    wait_for_vault_scan()
+    legacy = _SCAN_STATE.get("legacy")
+    return list(legacy) if legacy is not None else legacy_payload_items()
+
+
+def _run_vault_scan(generation: int):
+    """One pass over payload headers: exact format version plus the v3 seal decision.
+
+    Runs in the background after unlock so that opening thousands of files (and
+    any antivirus inspection of them) never delays sign-in.
+    """
+    global _FORMAT_CACHE, LEGACY_PAYLOADS_REJECTED
+    try:
+        version = _scan_vault_format_version()
+        legacy = legacy_payload_items() if os.path.exists(KEY_ENVELOPE_PATH) else []
+        index_is_v3 = os.path.exists(INDEX_PATH) and _locked_payload_version(INDEX_PATH) == 3
+    except (OSError, ValueError):
+        return
+    with _SCAN_LOCK:
+        if generation != _SCAN_STATE["generation"] or (ACTIVE_DEK is None and ACTIVE_FERNET is None):
+            return
+        _FORMAT_CACHE = version
+        _SCAN_STATE["legacy"] = legacy
+        LEGACY_PAYLOADS_REJECTED = bool(ACTIVE_DEK is not None and os.path.exists(KEY_ENVELOPE_PATH)
+                                        and index_is_v3 and not legacy)
+
+
+def legacy_payload_items() -> list:
+    """Indexed payloads still in the AAD-less v2 format (expected only before migration)."""
+    found = []
+    for item in list(DECRYPTED_INDEX):
+        for identifier, kind in ((item.get('enc_id'), 'media'), (item.get('enc_thumb_id'), 'thumb')):
+            if not identifier or is_internal_placeholder(item):
+                continue
+            try:
+                payload_path = safe_vault_path(identifier)
+                if os.path.isfile(payload_path) and _locked_payload_version(payload_path) == 2:
+                    found.append({'enc_id': identifier, 'name': item.get('name', ''), 'kind': kind})
+            except (OSError, ValueError):
+                continue
+    return found
+
+
+def _scan_vault_format_version() -> int | None:
     """Report the unlocked vault's actual ciphertext format, not just its metadata layout."""
     if ACTIVE_FERNET is not None and ACTIVE_DEK is None:
         return 1
@@ -1107,13 +1179,13 @@ def active_vault_format_version() -> int | None:
         # an envelope migration even if a recent index write already emitted v3.
         if not os.path.exists(KEY_ENVELOPE_PATH):
             return 2
-        versions = {encrypted_payload_version(INDEX_PATH)}
-        for item in DECRYPTED_INDEX:
+        versions = {_locked_payload_version(INDEX_PATH)}
+        for item in list(DECRYPTED_INDEX):
             for identifier in (item.get('enc_id'), item.get('enc_thumb_id')):
                 if identifier:
                     payload_path = safe_vault_path(identifier)
                     if os.path.isfile(payload_path):
-                        versions.add(encrypted_payload_version(payload_path))
+                        versions.add(_locked_payload_version(payload_path))
         if versions <= {3}:
             return 3
         if versions <= {2, 3} and 2 in versions:
@@ -1184,17 +1256,20 @@ def derive_key(password: str, salt: bytes) -> bytes:
     return base64.urlsafe_b64encode(kdf.derive(password.encode('utf-8')))
 
 def save_index():
-    """Save the decrypted index to disk, encrypted with the active key."""
+    """Save the decrypted index to disk, encrypted with the active key.
+
+    Raises when the vault is locked so callers never continue (for example by
+    deleting ciphertext) after an index commit that did not happen.
+    """
     with VAULT_OPERATION_LOCK:
-        if DECRYPTED_INDEX is not None:
-            new_json_bytes = json.dumps(DECRYPTED_INDEX, indent=2).encode('utf-8')
-            if ACTIVE_DEK is not None:
-                ciphertext = vault_encrypt(new_json_bytes, ACTIVE_DEK, context="index")
-            elif ACTIVE_FERNET is not None:
-                ciphertext = ACTIVE_FERNET.encrypt(new_json_bytes)
-            else:
-                return
-            atomic_write(INDEX_PATH, ciphertext)
+        if ACTIVE_DEK is None and ACTIVE_FERNET is None:
+            raise RuntimeError("Vault is locked; the index was not saved")
+        new_json_bytes = json.dumps(DECRYPTED_INDEX, indent=2).encode('utf-8')
+        if ACTIVE_DEK is not None:
+            ciphertext = vault_encrypt(new_json_bytes, ACTIVE_DEK, context="index")
+        else:
+            ciphertext = ACTIVE_FERNET.encrypt(new_json_bytes)
+        atomic_write(INDEX_PATH, ciphertext)
 
 
 def validate_encrypted_id(value: str) -> str:
@@ -1275,6 +1350,7 @@ def load_vault(password: str, *, allow_initialize=False):
         DECRYPTED_INDEX = []
         ENC_ID_LOOKUP = {}
         LAST_ACTIVITY_TIME = time.time()
+        refresh_vault_seal()
         return True, "Vault initialized & unlocked"
 
     if state in {"v2", "v3"}:
@@ -1309,6 +1385,7 @@ def load_vault(password: str, *, allow_initialize=False):
         ACTIVE_DEK = dek
         ACTIVE_FERNET = None
         LAST_ACTIVITY_TIME = time.time()
+        refresh_vault_seal()
         return True, "Vault unlocked successfully"
 
     # Legacy Fernet vault.
@@ -1331,16 +1408,52 @@ def load_vault(password: str, *, allow_initialize=False):
     ACTIVE_FERNET = fernet
     ACTIVE_DEK = None
     LAST_ACTIVITY_TIME = time.time()
+    refresh_vault_seal()
     return True, "Vault unlocked successfully (legacy format — migration available)"
 
+
+def refresh_vault_seal():
+    """Start the background format scan that may seal a fully-v3 vault.
+
+    Once sealed, AAD-less v2 payloads are refused for the rest of the session: a
+    v2 payload can only appear in a fully migrated vault if someone swapped an
+    old ciphertext in, so it is rejected instead of being served.
+    """
+    global LEGACY_PAYLOADS_REJECTED, _FORMAT_CACHE
+    with _SCAN_LOCK:
+        LEGACY_PAYLOADS_REJECTED = False
+        _FORMAT_CACHE = None
+        _SCAN_STATE["generation"] += 1
+        _SCAN_STATE["legacy"] = None
+        _SCAN_STATE["thread"] = None
+        if ACTIVE_DEK is None and ACTIVE_FERNET is None:
+            return
+        generation = _SCAN_STATE["generation"]
+        if not VAULT_SCAN_IN_BACKGROUND:
+            thread = None
+        else:
+            thread = threading.Thread(target=_run_vault_scan, args=(generation,), daemon=True)
+            _SCAN_STATE["thread"] = thread
+    if thread is None:
+        _run_vault_scan(generation)
+    else:
+        thread.start()
+
+
 def lock_vault():
-    """Lock the vault — clear all keys and session state from memory."""
-    global ACTIVE_FERNET, ACTIVE_DEK, DECRYPTED_INDEX, ENC_ID_LOOKUP
+    """Lock the vault — clear all keys, caches and session state from memory."""
+    global ACTIVE_FERNET, ACTIVE_DEK, DECRYPTED_INDEX, ENC_ID_LOOKUP, LEGACY_PAYLOADS_REJECTED, _FORMAT_CACHE
     ACTIVE_FERNET = None
     ACTIVE_DEK = None
     DECRYPTED_INDEX = []
     ENC_ID_LOOKUP = {}
+    LEGACY_PAYLOADS_REJECTED = False
+    _FORMAT_CACHE = None
+    with _SCAN_LOCK:
+        _SCAN_STATE["generation"] += 1
+        _SCAN_STATE["legacy"] = None
     ACTIVE_SESSIONS.clear()
+    clear_media_caches()
 
 
 def change_vault_password(old_password: str, new_password: str):
@@ -1369,6 +1482,17 @@ def change_vault_password(old_password: str, new_password: str):
                     os.remove(legacy_key_path)
             except OSError:
                 pass
+
+def _same_ciphertext_header(left: str, right: str) -> bool:
+    """Cheap equality check: size plus format marker and nonce (any re-encryption changes the nonce)."""
+    try:
+        if os.path.getsize(left) != os.path.getsize(right):
+            return False
+        with open(left, 'rb') as a, open(right, 'rb') as b:
+            return a.read(64) == b.read(64)
+    except OSError:
+        return False
+
 
 GDRIVE_CACHE_PATH = None
 GDRIVE_CACHE_TIME = 0
@@ -1436,7 +1560,7 @@ def perform_google_drive_backup():
     for main_file in main_files:
         if os.path.exists(main_file):
             dest_file = os.path.join(target_backup_dir, os.path.basename(main_file))
-            if not os.path.exists(dest_file) or os.path.getmtime(main_file) > os.path.getmtime(dest_file):
+            if not os.path.exists(dest_file) or not _same_ciphertext_header(main_file, dest_file):
                 shutil.copy2(main_file, dest_file)
                 copied_files_count += 1
                 total_bytes_copied += os.path.getsize(main_file)
@@ -1447,13 +1571,119 @@ def perform_google_drive_backup():
             dst_p = os.path.join(target_data_dir, fname)
 
             if os.path.isfile(src_p):
-                if not os.path.exists(dst_p) or os.path.getsize(src_p) != os.path.getsize(dst_p):
+                if not os.path.exists(dst_p) or not _same_ciphertext_header(src_p, dst_p):
                     shutil.copy2(src_p, dst_p)
                     copied_files_count += 1
                     total_bytes_copied += os.path.getsize(src_p)
 
     copied_mb = f"{total_bytes_copied / (1024*1024):.2f} MB"
     return True, f"Cloud backup complete to {target_backup_dir}", target_backup_dir, copied_files_count, copied_mb
+class MediaError(Exception):
+    """A media item cannot be rendered safely."""
+
+
+MEDIA_DECODE_SLOTS = threading.BoundedSemaphore(2)
+_MEDIA_CACHE_LOCK = threading.Lock()
+_PREVIEW_CACHE: "OrderedDict[str, tuple[bytes, str]]" = OrderedDict()
+_PREVIEW_CACHE_SIZE = 0
+_PLAINTEXT_CACHE = {"id": None, "data": None}
+NATIVE_IMAGE_TYPES = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'GIF': 'image/gif', 'WEBP': 'image/webp'}
+STILL_IMAGE_BRANDS = {b'heic', b'heix', b'hevc', b'hevx', b'heim', b'heis', b'mif1', b'msf1', b'avif', b'avis'}
+
+
+def clear_media_caches():
+    global _PREVIEW_CACHE_SIZE
+    with _MEDIA_CACHE_LOCK:
+        _PREVIEW_CACHE.clear()
+        _PREVIEW_CACHE_SIZE = 0
+        _PLAINTEXT_CACHE["id"] = None
+        _PLAINTEXT_CACHE["data"] = None
+
+
+def preview_cache_get(key: str):
+    with _MEDIA_CACHE_LOCK:
+        value = _PREVIEW_CACHE.get(key)
+        if value is not None:
+            _PREVIEW_CACHE.move_to_end(key)
+        return value
+
+
+def preview_cache_put(key: str, value: tuple):
+    global _PREVIEW_CACHE_SIZE
+    size = len(value[0])
+    if size > PREVIEW_CACHE_BYTES // 4:
+        return
+    with _MEDIA_CACHE_LOCK:
+        if key in _PREVIEW_CACHE:
+            _PREVIEW_CACHE_SIZE -= len(_PREVIEW_CACHE.pop(key)[0])
+        _PREVIEW_CACHE[key] = value
+        _PREVIEW_CACHE_SIZE += size
+        while _PREVIEW_CACHE_SIZE > PREVIEW_CACHE_BYTES and _PREVIEW_CACHE:
+            _, evicted = _PREVIEW_CACHE.popitem(last=False)
+            _PREVIEW_CACHE_SIZE -= len(evicted[0])
+
+
+def sniff_video_type(data: bytes) -> str | None:
+    """Content type for video containers browsers can stream, or None."""
+    if len(data) >= 12 and data[4:8] == b'ftyp':
+        return None if data[8:12] in STILL_IMAGE_BRANDS else 'video/mp4'
+    if data[:4] == b'\x1a\x45\xdf\xa3':
+        return 'video/webm'
+    if data[:4] == b'RIFF' and data[8:12] == b'AVI ':
+        return 'video/x-msvideo'
+    return None
+
+
+def identify_image(data: bytes) -> tuple[str, tuple[int, int]]:
+    """Format and size from the header only (no pixel decoding)."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            return image.format or '', image.size
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise MediaError("Image dimensions exceed the safety limit") from exc
+    except Exception as exc:
+        raise MediaError("Not a supported image") from exc
+
+
+def render_image(data: bytes, max_edge: int, quality: int) -> bytes:
+    """Decode within a pixel budget, apply EXIF orientation, fit and re-encode as JPEG."""
+    with MEDIA_DECODE_SLOTS:
+        try:
+            with Image.open(io.BytesIO(data)) as image:
+                if image.format == 'JPEG':
+                    # DCT scaling decodes straight to roughly the target size.
+                    image.draft('RGB', (max_edge, max_edge))
+                if image.size[0] * image.size[1] > MEDIA_DECODE_MAX_PIXELS:
+                    raise MediaError("Image is too large to render safely")
+                image.seek(0)
+                rendered = ImageOps.exif_transpose(image)
+                rendered.thumbnail((max_edge, max_edge), Image.LANCZOS)
+                if rendered.mode in ('RGBA', 'LA', 'P', 'PA'):
+                    rendered = rendered.convert('RGBA')
+                    backdrop = Image.new('RGB', rendered.size, (24, 28, 36))
+                    backdrop.paste(rendered, mask=rendered.getchannel('A'))
+                    rendered = backdrop
+                elif rendered.mode != 'RGB':
+                    rendered = rendered.convert('RGB')
+                output = io.BytesIO()
+                rendered.save(output, 'JPEG', quality=quality, optimize=True, progressive=True)
+                return output.getvalue()
+        except MediaError:
+            raise
+        except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+            raise MediaError("Image dimensions exceed the safety limit") from exc
+        except Exception as exc:
+            raise MediaError("Image could not be decoded") from exc
+
+
+def classify_upload(data: bytes, filename: str) -> str:
+    """Return 'video' or 'image' for acceptable uploads; raise MediaError otherwise."""
+    if sniff_video_type(data):
+        return 'video'
+    identify_image(data)
+    return 'image'
+
+
 def safe_child_path(root: str, *parts: str) -> str:
     """Resolve a child path beneath root, including symlink/junction resolution."""
     root_path = os.path.normcase(os.path.realpath(os.path.abspath(root)))
@@ -1468,8 +1698,10 @@ def safe_vault_path(filename: str) -> str:
 
 
 def validate_filename(filename: str) -> str:
-    if not filename or filename in {'.', '..'}:
+    if not isinstance(filename, str) or not filename or filename in {'.', '..'}:
         raise ValueError("Invalid filename")
+    if len(filename) > MAX_FILENAME_LENGTH:
+        raise ValueError("Filename is too long")
     if filename != os.path.basename(filename) or '/' in filename or '\\' in filename:
         raise ValueError("Filename must not contain path separators")
     if any(ord(ch) < 32 or ch == '\x7f' for ch in filename):
@@ -1478,13 +1710,45 @@ def validate_filename(filename: str) -> str:
 
 
 def normalize_subfolder(value: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError("Invalid subfolder")
     normalized = value.strip().replace('\\', '/').strip('/')
     if not normalized or normalized in {'.', '__UNCATEGORIZED__', '__ALL__'}:
         return ''
-    parts = normalized.split('/')
-    if any(part in {'', '.', '..'} or any(ord(ch) < 32 or ch == '\x7f' for ch in part) for part in parts):
+    parts = [part.strip() for part in normalized.split('/')]
+    if any(part in {'', '.', '..'} or part.startswith('__') or len(part) > MAX_FOLDER_SEGMENT_LENGTH
+           or any(ord(ch) < 32 or ch == '\x7f' for ch in part) for part in parts):
         raise ValueError("Invalid subfolder")
-    return '/'.join(parts)
+    joined = '/'.join(parts)
+    if len(joined) > MAX_FOLDER_PATH_LENGTH:
+        raise ValueError("Folder path is too long")
+    return joined
+
+
+WINDOWS_RESERVED_NAMES = {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(1, 10)),
+                          *(f'LPT{i}' for i in range(1, 10))}
+
+
+def export_safe_name(name: str, fallback: str = 'unnamed') -> str:
+    """Make one path component safe to create on Windows without changing its meaning much."""
+    cleaned = ''.join('_' if ch in '<>:"/\\|?*' or ord(ch) < 32 else ch for ch in str(name))
+    cleaned = cleaned.rstrip(' .').strip() or fallback
+    if cleaned.split('.')[0].upper() in WINDOWS_RESERVED_NAMES:
+        cleaned = f'_{cleaned}'
+    return cleaned[:200]
+
+
+def unique_export_name(used: set, name: str) -> str:
+    """Avoid case-insensitive collisions inside one export directory."""
+    candidate, counter = name, 2
+    stem, dot, extension = name.rpartition('.')
+    if not dot:
+        stem, extension = name, ''
+    while candidate.casefold() in used:
+        candidate = f"{stem} ({counter}){'.' + extension if extension else ''}"
+        counter += 1
+    used.add(candidate.casefold())
+    return candidate
 
 
 def commit_item_deletions(items: list) -> int:
@@ -1514,7 +1778,7 @@ def commit_item_deletions(items: list) -> int:
                 try:
                     path = safe_vault_path(identifier)
                     if os.path.exists(path):
-                        os.remove(path)
+                        _retry_sharing_violation(os.remove, path)
                 except OSError as exc:
                     print(f"Ciphertext cleanup notice for {identifier}: {exc}")
         return len(items)
@@ -1631,7 +1895,7 @@ def _create_integrity_recovery(action: str) -> tuple[str, dict]:
         'version': 1,
         'created_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         'action': action,
-        'vault_format_version': active_vault_format_version(),
+        'vault_format_version': vault_format_version_estimate(),
     }
     return recovery_dir, manifest
 
@@ -1743,11 +2007,15 @@ def repair_vault_integrity(action: str, requested_ids: list) -> dict:
         }
 
 
-def migrate_vault_to_v3(password: str, *, _fault_at: str | None = None) -> int:
-    """Transactionally migrate an unlocked v1 or v2 vault to context-bound v3."""
+def migrate_vault_to_v3(password: str, *, _fault_at: str | None = None, rekey: bool = False) -> int:
+    """Transactionally migrate an unlocked v1 or v2 vault to context-bound v3.
+
+    With ``rekey=True`` an already-v3 vault is re-encrypted the same way under a
+    fresh data key, which makes every older copy of its ciphertext unusable.
+    """
     global ACTIVE_DEK, ACTIVE_FERNET, MIGRATION_IN_PROGRESS
     source_version = active_vault_format_version()
-    if source_version not in (1, 2):
+    if source_version not in ((1, 2, 3) if rekey else (1, 2)):
         raise ValueError("No v1 or v2 vault is active")
     if len(password) < MIN_PASSWORD_LENGTH:
         raise ValueError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
@@ -1776,12 +2044,15 @@ def migrate_vault_to_v3(password: str, *, _fault_at: str | None = None) -> int:
             verified_dek = unwrap_dek(wrapped_dek, derive_kek(password, salt))
         if ACTIVE_DEK is None or not secrets.compare_digest(verified_dek, ACTIVE_DEK):
             raise ValueError("Active DEK mismatch")
-        dek = ACTIVE_DEK
+        source_dek = ACTIVE_DEK
+        # A fresh data key means no ciphertext from before the migration can be
+        # swapped back into the v3 vault later.
+        dek = generate_dek()
 
         def decrypt_source(ciphertext: bytes, context: str) -> bytes:
             if not ciphertext.startswith((b'\x02', b'\x03')):
                 raise ValueError(f"Expected AES-GCM ciphertext for {context}")
-            return vault_decrypt(ciphertext, dek, context=context)
+            return vault_decrypt(ciphertext, source_dek, context=context)
 
     expected_contexts = {}
     media_ids = set()
@@ -1880,6 +2151,8 @@ def migrate_vault_to_v3(password: str, *, _fault_at: str | None = None) -> int:
             ACTIVE_DEK = dek
             ACTIVE_FERNET = None
             recover_interrupted_migration()
+            clear_media_caches()
+            refresh_vault_seal()
             return migrated_count
     except Exception:
         if journal_written:
@@ -1891,16 +2164,487 @@ def migrate_vault_to_v3(password: str, *, _fault_at: str | None = None) -> int:
         MIGRATION_IN_PROGRESS = False
 
 
+def rotate_data_key(password: str, *, _fault_at: str | None = None) -> int:
+    """Re-encrypt every payload of an unlocked vault under a newly generated data key."""
+    return migrate_vault_to_v3(password, _fault_at=_fault_at, rekey=True)
+
+
 def migrate_legacy_vault(password: str, *, _fault_at: str | None = None) -> int:
     """Backward-compatible API name for the v1/v2-to-v3 migration."""
     return migrate_vault_to_v3(password, _fault_at=_fault_at)
 
 
+def resource_dir() -> str:
+    """Directory holding bundled resources (PyInstaller extraction dir when frozen)."""
+    return getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+
+
+WEB_PAGES = {'/': 'app.html'}
+WEB_ASSETS = {
+    '/assets/app.css': ('assets/app.css', 'text/css; charset=utf-8'),
+    '/assets/app.js': ('assets/app.js', 'text/javascript; charset=utf-8'),
+    '/assets/vault.js': ('assets/vault.js', 'text/javascript; charset=utf-8'),
+    '/assets/kdf-worker.js': ('assets/kdf-worker.js', 'text/javascript; charset=utf-8'),
+    '/assets/argon2.js': ('assets/argon2.js', 'text/javascript; charset=utf-8'),
+    '/assets/theme.js': ('assets/theme.js', 'text/javascript; charset=utf-8'),
+    '/assets/favicon.svg': ('assets/favicon.svg', 'image/svg+xml'),
+    '/assets/icon-180.png': ('assets/icon-180.png', 'image/png'),
+    '/assets/icon-512.png': ('assets/icon-512.png', 'image/png'),
+    '/assets/manifest.webmanifest': ('assets/manifest.webmanifest', 'application/manifest+json'),
+    '/favicon.ico': ('assets/icon-180.png', 'image/png'),
+}
+_WEB_CACHE = {}
+_WEB_CACHE_LOCK = threading.Lock()
+
+
+def web_resource(relative: str) -> bytes:
+    """Read a bundled web file once; pages get the icon sprite and version inlined."""
+    with _WEB_CACHE_LOCK:
+        if relative not in _WEB_CACHE:
+            root = os.path.join(resource_dir(), 'web')
+            with open(safe_child_path(root, *relative.split('/')), 'rb') as handle:
+                data = handle.read()
+            if relative.endswith('.html'):
+                with open(os.path.join(root, 'icons.svg'), 'rb') as icons:
+                    data = data.replace(b'<!--ICONS-->', icons.read())
+                data = data.replace(b'{{VERSION}}', VERSION.encode('ascii'))
+            _WEB_CACHE[relative] = data
+        return _WEB_CACHE[relative]
+
+
+# 'wasm-unsafe-eval' lets the page compile the bundled Argon2 WebAssembly module;
+# it does not permit eval() of JavaScript.
+PAGE_CSP = ("default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; "
+            "img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self'; manifest-src 'self'; "
+            "base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'")
+
+
+def allowed_request_hosts() -> set:
+    """Host header values this server answers to (DNS-rebinding defence)."""
+    hosts = {'localhost', '127.0.0.1', '::1', *LAN_IPS}
+    try:
+        name = socket.gethostname().lower()
+        hosts.update({name, f'{name}.local', f'{name}.lan'})
+    except OSError:
+        pass
+    extra = os.environ.get('CRYPTHAVEN_ALLOWED_HOSTS', '')
+    hosts.update(part.strip().lower() for part in extra.split(',') if part.strip())
+    return hosts
+
+
+def parse_byte_range(header: str, total: int):
+    """Parse a single 'bytes=' range. Returns (start, end), None to ignore, or 'unsatisfiable'."""
+    match = re.fullmatch(r'\s*bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*', header or '')
+    if not match or total <= 0:
+        return None
+    first, last = match.groups()
+    if not first and not last:
+        return None
+    if not first:
+        suffix = int(last)
+        if suffix == 0:
+            return 'unsatisfiable'
+        return max(0, total - suffix), total - 1
+    start = int(first)
+    end = int(last) if last else total - 1
+    if start >= total or end < start:
+        return 'unsatisfiable'
+    return start, min(end, total - 1)
+
+
+def prune_sessions():
+    """Drop expired sessions and keep the table bounded (oldest activity first)."""
+    now = time.time()
+    for token, session in list(ACTIVE_SESSIONS.items()):
+        if now - session.get('created', 0) > SESSION_ABSOLUTE_TIMEOUT_SECONDS:
+            ACTIVE_SESSIONS.pop(token, None)
+    while len(ACTIVE_SESSIONS) >= MAX_ACTIVE_SESSIONS:
+        oldest = min(ACTIVE_SESSIONS, key=lambda token: ACTIVE_SESSIONS[token].get('last_seen', 0))
+        ACTIVE_SESSIONS.pop(oldest, None)
+
+
+def find_item(enc_id: str):
+    for item in DECRYPTED_INDEX:
+        if item.get('enc_id') == enc_id:
+            return item
+    return None
+
+
+def read_payload(identifier: str, context: str) -> bytes:
+    """Decrypt one stored payload with its context; raises on any failure."""
+    with open(safe_vault_path(identifier), 'rb') as handle:
+        ciphertext = handle.read()
+    if ACTIVE_DEK is not None:
+        return vault_decrypt(ciphertext, ACTIVE_DEK, fernet_fallback=ACTIVE_FERNET, context=context)
+    if ACTIVE_FERNET is not None:
+        return ACTIVE_FERNET.decrypt(ciphertext)
+    raise RuntimeError("Vault is locked")
+
+
+def media_plaintext(item: dict) -> bytes:
+    """Decrypted media bytes, keeping the most recent video in memory for range requests."""
+    enc_id = item['enc_id']
+    with _MEDIA_CACHE_LOCK:
+        if _PLAINTEXT_CACHE["id"] == enc_id:
+            return _PLAINTEXT_CACHE["data"]
+    data = read_payload(enc_id, f"media:{enc_id}")
+    if (item.get('is_video') or item.get('is_live_photo')) and len(data) <= PLAINTEXT_CACHE_MAX_BYTES:
+        with _MEDIA_CACHE_LOCK:
+            _PLAINTEXT_CACHE["id"] = enc_id
+            _PLAINTEXT_CACHE["data"] = data
+    return data
+
+
+def store_generated_thumbnail(item: dict, thumbnail: bytes):
+    """Persist a lazily generated thumbnail, if the item is still indexed and has none."""
+    with VAULT_OPERATION_LOCK:
+        if ACTIVE_DEK is None or item.get('enc_thumb_id') or find_item(item['enc_id']) is not item:
+            return
+        enc_thumb_id = f"enc_t_{secrets.token_hex(8)}.enc"
+        atomic_write(safe_vault_path(enc_thumb_id), vault_encrypt(thumbnail, ACTIVE_DEK, context=f"thumb:{enc_thumb_id}"))
+        item['enc_thumb_id'] = enc_thumb_id
+        try:
+            save_index()
+        except Exception:
+            item['enc_thumb_id'] = None
+            try:
+                os.remove(safe_vault_path(enc_thumb_id))
+            except OSError:
+                pass
+            raise
+
+
+# ── Zero-knowledge vault service ───────────────────────────────────────────
+# Browsers derive keys and decrypt everything themselves. The server stores
+# and returns ciphertext only, and authenticates a client with a one-way token:
+#     material = Argon2id(password, salt)            (PBKDF2 for v1 vaults)
+#     token    = SHA-256("CryptHaven-auth-v1:" || material)
+#     verifier = SHA-256(token)                      (stored in vault_auth.json)
+# Neither value lets the server unwrap the data key.
+AUTH_TOKEN_DOMAIN = b"CryptHaven-auth-v1:"
+AUTH_RECORD_VERSION = 1
+MAX_INDEX_BYTES = 64 * 1024 * 1024
+V1_PBKDF2_ITERATIONS = 100_000
+REWRITE_STATE = {"token": None, "started": 0.0, "touched": 0.0}
+REWRITE_IDLE_TIMEOUT_SECONDS = 600
+_HEADER_SCAN = {"generation": 0, "thread": None, "result": None}
+_HEADER_SCAN_LOCK = threading.Lock()
+
+
+def vault_state() -> str:
+    state = vault_metadata_state(VAULT_FOLDER)
+    return "v1" if state == "legacy" else state
+
+
+def current_kdf_salt() -> bytes | None:
+    """The public salt that the browser needs for key derivation (never secret)."""
+    state = vault_state()
+    try:
+        if state == "v3":
+            with open(KEY_ENVELOPE_PATH, 'r', encoding='utf-8') as handle:
+                return base64.b64decode(json.load(handle)["salt"], validate=True)
+        if state in {"v2", "v1"}:
+            with open(SALT_PATH, 'rb') as handle:
+                return handle.read()
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
+def public_kdf_parameters() -> dict | None:
+    state = vault_state()
+    salt = current_kdf_salt()
+    if salt is None:
+        return None
+    if state == "v3":
+        with open(KEY_ENVELOPE_PATH, 'r', encoding='utf-8') as handle:
+            envelope = json.load(handle)
+        return {"kind": "argon2id", "salt": base64.b64encode(salt).decode('ascii'),
+                "time_cost": int(envelope["time_cost"]), "memory_cost": int(envelope["memory_cost"]),
+                "parallelism": int(envelope["parallelism"])}
+    if state == "v2":
+        return {"kind": "argon2id", "salt": base64.b64encode(salt).decode('ascii'), "time_cost": ARGON2_TIME_COST,
+                "memory_cost": ARGON2_MEMORY_COST, "parallelism": ARGON2_PARALLELISM}
+    return {"kind": "pbkdf2-sha256", "salt": base64.b64encode(salt).decode('ascii'), "iterations": V1_PBKDF2_ITERATIONS}
+
+
+def salt_fingerprint(salt: bytes) -> str:
+    return hashlib.sha256(b"CryptHaven-salt:" + salt).hexdigest()
+
+
+def read_auth_record() -> dict | None:
+    """The stored verifier, only if it belongs to the vault's current salt."""
+    salt = current_kdf_salt()
+    if salt is None or not AUTH_PATH or not os.path.isfile(AUTH_PATH):
+        return None
+    try:
+        with open(AUTH_PATH, 'r', encoding='utf-8') as handle:
+            record = json.load(handle)
+        if (record.get("version") != AUTH_RECORD_VERSION
+                or not re.fullmatch(r"[0-9a-f]{64}", str(record.get("verifier", "")))
+                or not secrets.compare_digest(str(record.get("salt_fingerprint", "")), salt_fingerprint(salt))):
+            return None
+        return record
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def write_auth_record(verifier: str):
+    if not re.fullmatch(r"[0-9a-f]{64}", verifier or ""):
+        raise ValueError("Invalid verifier")
+    salt = current_kdf_salt()
+    if salt is None:
+        raise ValueError("Vault has no key-derivation salt")
+    record = {"version": AUTH_RECORD_VERSION, "verifier": verifier, "salt_fingerprint": salt_fingerprint(salt)}
+    atomic_write(AUTH_PATH, (json.dumps(record, sort_keys=True, indent=2) + "\n").encode('utf-8'), mode=0o600)
+
+
+def token_matches_verifier(token_hex: str) -> bool:
+    record = read_auth_record()
+    if record is None or not re.fullmatch(r"[0-9a-f]{64}", token_hex or ""):
+        return False
+    candidate = hashlib.sha256(bytes.fromhex(token_hex)).hexdigest()
+    return secrets.compare_digest(candidate, record["verifier"])
+
+
+def canonical_envelope_bytes(fields) -> bytes:
+    """Validate a browser-built key envelope and serialize it exactly like the Python writer."""
+    if not isinstance(fields, dict):
+        raise ValueError("Invalid key envelope")
+    try:
+        time_cost, memory_cost, parallelism = int(fields["time_cost"]), int(fields["memory_cost"]), int(fields["parallelism"])
+        salt = base64.b64decode(fields["salt"], validate=True)
+        wrapped = base64.b64decode(fields["wrapped_dek"], validate=True)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Invalid key envelope") from exc
+    if (fields.get("magic") != KEY_ENVELOPE_MAGIC or fields.get("version") != KEY_ENVELOPE_VERSION
+            or fields.get("kdf") != "argon2id"):
+        raise ValueError("Unsupported key envelope")
+    if not (1 <= time_cost <= 10 and 8192 <= memory_cost <= 1048576 and 1 <= parallelism <= 16):
+        raise ValueError("Unsafe key derivation parameters")
+    if (time_cost, memory_cost, parallelism) < (ARGON2_TIME_COST, ARGON2_MEMORY_COST, ARGON2_PARALLELISM):
+        raise ValueError("Key derivation parameters are weaker than the CryptHaven minimum")
+    if len(salt) != KEK_SALT_SIZE or len(wrapped) != NONCE_SIZE + DEK_SIZE + 16:
+        raise ValueError("Invalid key envelope")
+    envelope = dict(key_envelope_header(salt, time_cost=time_cost, memory_cost=memory_cost, parallelism=parallelism))
+    envelope["wrapped_dek"] = base64.b64encode(wrapped).decode('ascii')
+    return (json.dumps(envelope, sort_keys=True, indent=2) + "\n").encode('utf-8')
+
+
+def require_v3_ciphertext(data: bytes, what: str):
+    if len(data) < 1 + NONCE_SIZE + 16 or data[:1] != b'\x03':
+        raise ValueError(f"{what} must be v3 AES-256-GCM ciphertext")
+
+
+def index_etag() -> str:
+    try:
+        with open(INDEX_PATH, 'rb') as handle:
+            return '"' + hashlib.sha256(handle.read()).hexdigest() + '"'
+    except OSError:
+        return '""'
+
+
+def _payload_marker(path: str) -> int:
+    with VAULT_OPERATION_LOCK:
+        with open(path, 'rb') as handle:
+            first = handle.read(1)
+    return first[0] if first else -1
+
+
+def vault_inventory() -> dict:
+    """Structure-only listing of the data folder: names, sizes and format markers."""
+    files, unexpected = [], []
+    if os.path.isdir(DATA_DIR):
+        for entry in os.scandir(DATA_DIR):
+            if not entry.is_file(follow_symlinks=False):
+                unexpected.append({'name': entry.name, 'type': 'symlink' if entry.is_symlink() else 'directory'})
+                continue
+            try:
+                validate_encrypted_id(entry.name)
+            except ValueError:
+                unexpected.append({'name': entry.name, 'type': 'invalid filename'})
+                continue
+            try:
+                marker = _payload_marker(entry.path)
+                files.append({'id': entry.name, 'size': entry.stat().st_size,
+                              'format': 3 if marker == 3 else 2 if marker == 2 else 1})
+            except OSError:
+                continue
+    files.sort(key=lambda item: item['id'])
+    return {'files': files, 'unexpected': unexpected}
+
+
+def _run_header_scan(generation: int):
+    try:
+        inventory = vault_inventory()
+        state = vault_state()
+        index_marker = _payload_marker(INDEX_PATH) if os.path.exists(INDEX_PATH) else -1
+    except OSError:
+        return
+    legacy = [item['id'] for item in inventory['files'] if item['format'] != 3]
+    result = {'sealed': state == 'v3' and index_marker == 3 and not legacy and not inventory['unexpected'],
+              'legacy_ids': legacy, 'files': len(inventory['files']),
+              'bytes': sum(item['size'] for item in inventory['files'])}
+    with _HEADER_SCAN_LOCK:
+        if generation == _HEADER_SCAN["generation"]:
+            _HEADER_SCAN["result"] = result
+
+
+def start_header_scan():
+    """Background scan of payload headers (no key needed) for the v3 seal and storage totals."""
+    with _HEADER_SCAN_LOCK:
+        _HEADER_SCAN["generation"] += 1
+        _HEADER_SCAN["result"] = None
+        generation = _HEADER_SCAN["generation"]
+        if not VAULT_SCAN_IN_BACKGROUND:
+            thread = None
+        else:
+            thread = threading.Thread(target=_run_header_scan, args=(generation,), daemon=True)
+            _HEADER_SCAN["thread"] = thread
+    if thread is None:
+        _run_header_scan(generation)
+    else:
+        thread.start()
+
+
+def header_scan_result(wait: float | None = None):
+    thread = _HEADER_SCAN.get("thread")
+    if wait and thread is not None and thread is not threading.current_thread():
+        thread.join(wait)
+    with _HEADER_SCAN_LOCK:
+        return _HEADER_SCAN["result"]
+
+
+def create_recovery_bundle(reason: str, extra: dict | None = None) -> str:
+    """Copy the encrypted index (and envelope) aside before a client-side repair."""
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    bundle = os.path.join(RECOVERY_DIR, f"{reason}-{stamp}")
+    os.makedirs(bundle, exist_ok=False)
+    for source in (INDEX_PATH, KEY_ENVELOPE_PATH):
+        if os.path.exists(source):
+            shutil.copy2(source, os.path.join(bundle, os.path.basename(source)))
+    manifest = {"created": stamp, "reason": reason, **(extra or {})}
+    atomic_write(os.path.join(bundle, "manifest.json"), (json.dumps(manifest, sort_keys=True, indent=2) + "\n").encode('utf-8'))
+    return bundle
+
+
+def rewrite_stage_dir(token: str) -> str:
+    return os.path.join(_migration_paths(token)["stage"], "data")
+
+
+def begin_rewrite() -> str:
+    with VAULT_OPERATION_LOCK:
+        if os.path.exists(MIGRATION_JOURNAL_PATH):
+            raise ValueError("A previous migration still needs recovery; restart CryptHaven first")
+        abort_rewrite()
+        token = secrets.token_hex(16)
+        os.makedirs(rewrite_stage_dir(token), exist_ok=False)
+        REWRITE_STATE["token"] = token
+        REWRITE_STATE["started"] = REWRITE_STATE["touched"] = time.time()
+        return token
+
+
+def abort_rewrite():
+    with VAULT_OPERATION_LOCK:
+        token = REWRITE_STATE.get("token")
+        REWRITE_STATE["token"] = None
+        if token:
+            _safe_remove_tree(_migration_paths(token)["stage"])
+
+
+def stage_rewrite_blob(token: str, identifier: str, data: bytes):
+    if not token or token != REWRITE_STATE.get("token"):
+        raise ValueError("No such rewrite in progress")
+    require_v3_ciphertext(data, "Staged payload")
+    atomic_write(safe_child_path(rewrite_stage_dir(token), validate_encrypted_id(identifier)), data)
+    REWRITE_STATE["touched"] = time.time()
+
+
+def commit_rewrite(token: str, index_bytes: bytes, envelope_fields, verifier: str, *, _fault_at: str | None = None) -> int:
+    """Journaled swap of a browser-re-encrypted vault (migration or key rotation).
+
+    The staged files must replace every current payload exactly; otherwise the
+    commit is refused and nothing changes. Interruptions roll back on restart.
+    """
+    global MIGRATION_IN_PROGRESS
+    if not token or token != REWRITE_STATE.get("token"):
+        raise ValueError("No such rewrite in progress")
+    require_v3_ciphertext(index_bytes, "Index")
+    envelope_bytes = canonical_envelope_bytes(envelope_fields)
+    if not re.fullmatch(r"[0-9a-f]{64}", verifier or ""):
+        raise ValueError("Invalid verifier")
+    paths = _migration_paths(token)
+    stage_data = rewrite_stage_dir(token)
+    with VAULT_OPERATION_LOCK:
+        try:
+            current = vault_inventory()
+            if current['unexpected']:
+                raise ValueError("Resolve unexpected entries in the data folder first")
+            current_ids = {item['id'] for item in current['files']}
+            staged_ids = {entry.name for entry in os.scandir(stage_data) if entry.is_file(follow_symlinks=False)}
+            if staged_ids != current_ids:
+                raise ValueError(f"Staged files do not match the vault ({len(current_ids - staged_ids)} missing, "
+                                 f"{len(staged_ids - current_ids)} extra)")
+            for identifier in staged_ids:
+                with open(os.path.join(stage_data, identifier), 'rb') as handle:
+                    if handle.read(1) != b'\x03':
+                        raise ValueError("Every staged payload must be v3")
+        except Exception:
+            # A refused commit leaves the vault untouched and frees it for normal use.
+            abort_rewrite()
+            raise
+        MIGRATION_IN_PROGRESS = True
+        journal_written = False
+        try:
+            shutil.copy2(INDEX_PATH, paths["backup_index"])
+            previous_envelope = os.path.exists(KEY_ENVELOPE_PATH)
+            if previous_envelope:
+                shutil.copy2(KEY_ENVELOPE_PATH, paths["backup_envelope"])
+            journal = {"token": token, "source_version": vault_state(), "previous_envelope": previous_envelope,
+                       "remove_legacy_keys": True, "new_envelope_sha256": hashlib.sha256(envelope_bytes).hexdigest()}
+            atomic_write(MIGRATION_JOURNAL_PATH, (json.dumps(journal, sort_keys=True, indent=2) + "\n").encode('utf-8'))
+            journal_written = True
+            _retry_sharing_violation(os.replace, DATA_DIR, paths["backup_data"])
+            _retry_sharing_violation(os.replace, stage_data, DATA_DIR)
+            if _fault_at == "after_data_swap":
+                raise RuntimeError("Injected rewrite interruption after data swap")
+            atomic_write(INDEX_PATH, index_bytes)
+            if _fault_at == "after_index_replace":
+                raise RuntimeError("Injected rewrite interruption after index replacement")
+            atomic_write(KEY_ENVELOPE_PATH, envelope_bytes)
+            REWRITE_STATE["token"] = None
+            recover_interrupted_migration()
+            write_auth_record(verifier)
+            start_header_scan()
+            return len(staged_ids)
+        except Exception:
+            if journal_written:
+                recover_interrupted_migration()
+            REWRITE_STATE["token"] = None
+            _safe_remove_tree(paths["stage"])
+            raise
+        finally:
+            MIGRATION_IN_PROGRESS = False
+
+
 class VaultGalleryHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = REQUEST_IDLE_TIMEOUT_SECONDS
+    server_version = "CryptHaven"
+    sys_version = ""
+
+    def version_string(self):
+        return "CryptHaven"
 
     def address_string(self):
         """Override to prevent slow/hanging reverse DNS lookups on client IP addresses."""
         return self.client_address[0]
+
+    def log_error(self, format, *args):
+        # An idle keep-alive connection closing after REQUEST_IDLE_TIMEOUT_SECONDS is normal.
+        if format.startswith("Request timed out"):
+            return
+        self.log_message(format, *args)
 
     def log_message(self, format, *args):
         """Safely handle log_message when sys.stderr is None in PyInstaller --noconsole mode."""
@@ -1913,17 +2657,142 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def send_response(self, code, message=None):
+        self._response_started = True
+        super().send_response(code, message)
+
     def inject_security_headers(self):
-        """Hardened Security Headers to block XSS, MIME-sniffing, Framing, and Clickjacking."""
+        """Strict CSP (no inline script or style anywhere) plus isolation headers."""
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('X-Frame-Options', 'DENY')
-        self.send_header('X-XSS-Protection', '1; mode=block')
+        self.send_header('X-XSS-Protection', '0')
         self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        self.send_header('Content-Security-Policy', PAGE_CSP)
+        self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
+        self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
+        self.send_header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()')
         self.send_header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+
+    def host_is_allowed(self) -> bool:
+        raw = self.headers.get('Host')
+        if raw is None:
+            return True
+        host = raw.strip().lower()
+        if host.startswith('['):
+            host = host[1:host.find(']')] if ']' in host else host
+        elif host.count(':') == 1:
+            host = host.split(':', 1)[0]
+        return host in allowed_request_hosts()
+
+    def request_is_same_origin(self) -> bool:
+        """Reject cross-site state changes (including first-run vault creation)."""
+        site = self.headers.get('Sec-Fetch-Site')
+        if site is not None:
+            return site.strip().lower() in {'same-origin', 'none'}
+        host = (self.headers.get('Host') or '').strip().lower()
+        origin = self.headers.get('Origin')
+        if origin is not None:
+            return bool(host) and origin.strip().lower() == f'https://{host}'
+        referer = self.headers.get('Referer')
+        if referer:
+            parts = urllib.parse.urlsplit(referer)
+            return parts.scheme == 'https' and parts.netloc.lower() == host
+        return True
+
+    def _dispatch(self, handler):
+        self._response_started = False
+        try:
+            if self.command == 'GET' and (self.headers.get('Content-Length') or self.headers.get('Transfer-Encoding')):
+                self.close_connection = True
+            if not self.host_is_allowed():
+                self.close_connection = True
+                self.send_json({'error': 'Unknown host'}, status=421)
+                return
+            handler()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, ssl.SSLError):
+            self.close_connection = True
+        except Exception as exc:
+            self.close_connection = True
+            print(f"Request error on {self.command} {urllib.parse.urlsplit(self.path).path}: {type(exc).__name__}")
+            if not self._response_started:
+                try:
+                    self.send_json({'error': 'Internal server error'}, status=500)
+                except Exception:
+                    pass
+
+    def read_body(self) -> bytes | None:
+        """Read the whole (already size-checked) request body before any lock is taken."""
+        length = int(self.headers.get('Content-Length') or 0)
+        if length <= 0:
+            return b''
+        data = self.rfile.read(length)
+        if len(data) != length:
+            self.close_connection = True
+            return None
+        return data
+
+    def form(self) -> dict:
+        return urllib.parse.parse_qs(self.body.decode('utf-8', errors='replace'), max_num_fields=64)
+
+    def json_body(self):
+        data = json.loads(self.body.decode('utf-8') or '{}')
+        if not isinstance(data, dict):
+            raise ValueError('Expected a JSON object')
+        return data
+
+    def json_id_list(self, data: dict, key: str = 'enc_ids') -> list:
+        values = data.get(key, [])
+        if not isinstance(values, list) or len(values) > MAX_BULK_IDS:
+            raise ValueError('Invalid identifier list')
+        return [validate_encrypted_id(value) for value in values]
+
+    def send_status(self, status: int):
+        self.send_response(status)
+        self.inject_security_headers()
+        self.send_header('Content-Length', '0')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+
+    def send_redirect(self, location: str, status: int = 302):
+        self.send_response(status)
+        self.inject_security_headers()
+        self.send_header('Location', location)
+        self.send_header('Content-Length', '0')
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+
+    def send_page(self, path: str):
+        body = web_resource(WEB_PAGES[path])
+        self.send_response(200)
+        self.inject_security_headers()
+        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_asset(self, path: str):
+        relative, content_type = WEB_ASSETS[path]
+        body = web_resource(relative)
+        etag = '"' + hashlib.sha256(body).hexdigest()[:32] + '"'
+        if self.headers.get('If-None-Match') == etag:
+            self.send_response(304)
+            self.send_header('ETag', etag)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.inject_security_headers()
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('ETag', etag)
+        self.end_headers()
+        self.wfile.write(body)
 
     def validate_request_size(self, path: str) -> bool:
         if self.headers.get('Transfer-Encoding'):
+            self.close_connection = True
             self.send_json({'error': 'Transfer-Encoding is not supported'}, status=400)
             return False
         raw_length = self.headers.get('Content-Length')
@@ -1932,18 +2801,23 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
         try:
             length = int(raw_length)
         except (TypeError, ValueError):
+            self.close_connection = True
             self.send_json({'error': 'Invalid Content-Length'}, status=400)
             return False
         if length < 0:
+            self.close_connection = True
             self.send_json({'error': 'Invalid Content-Length'}, status=400)
             return False
         if path == '/login':
             limit = MAX_LOGIN_BODY_BYTES
-        elif path == '/api/upload':
-            limit = MAX_UPLOAD_BYTES + MAX_REQUEST_METADATA_BYTES
+        elif path.startswith('/api/vault/blob/') or (path.startswith('/api/vault/rewrite/') and '/blob/' in path):
+            limit = MAX_UPLOAD_BYTES + 64
+        elif path in {'/api/vault/index', '/api/vault/initialize'} or path.endswith('/commit'):
+            limit = MAX_INDEX_BYTES * 2
         else:
             limit = MAX_REQUEST_METADATA_BYTES
         if length > limit:
+            self.close_connection = True
             self.send_json({'error': 'Request body too large'}, status=413)
             return False
         return True
@@ -2021,14 +2895,10 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
         now = time.time()
         self.auth_session_token = ''
 
-        if MIGRATION_IN_PROGRESS:
-            return False
-        
-        if now - LAST_ACTIVITY_TIME > INACTIVITY_TIMEOUT_SECONDS:
-            lock_vault()
-            return False
-
-        if ACTIVE_FERNET is None and ACTIVE_DEK is None:
+        if ACTIVE_SESSIONS and now - LAST_ACTIVITY_TIME > INACTIVITY_TIMEOUT_SECONDS:
+            with VAULT_OPERATION_LOCK:
+                if time.time() - LAST_ACTIVITY_TIME > INACTIVITY_TIMEOUT_SECONDS:
+                    lock_vault()
             return False
 
         session_token = self.session_token_from_request()
@@ -2045,2862 +2915,566 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
 
         return False
 
-    def send_html(self, content, status=200):
-        self.send_response(status)
-        self.inject_security_headers()
-        self.send_header('Content-Type', 'text/html; charset=utf-8')
-        self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
-        self.send_header('Pragma', 'no-cache')
-        self.send_header('Expires', '0')
-        self.end_headers()
-        self.wfile.write(content.encode('utf-8'))
-
     def send_json(self, data, status=200):
+        body = json.dumps(data).encode('utf-8')
         self.send_response(status)
         self.inject_security_headers()
         self.send_header('Content-Type', 'application/json')
-        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
         self.end_headers()
-        self.wfile.write(json.dumps(data).encode('utf-8'))
+        self.wfile.write(body)
 
-    def send_bytes(self, data, mime, status=200):
-        try:
-            self.send_response(status)
-            self.inject_security_headers()
-            self.send_header('Content-Type', mime)
-            self.send_header('Content-Length', str(len(data)))
-            self.send_header('Accept-Ranges', 'bytes')
-            self.send_header('Cache-Control', 'private, no-store')
-            self.end_headers()
-            self.wfile.write(data)
-        except Exception:
-            pass
+    def send_bytes(self, data, mime, status=200, extra_headers=None):
+        self.send_response(status)
+        self.inject_security_headers()
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Accept-Ranges', 'bytes')
+        self.send_header('Cache-Control', 'private, no-store')
+        self.send_header('Content-Disposition', 'inline')
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self._dispatch(self._do_GET)
 
     def do_POST(self):
+        self._dispatch(self._do_POST_entry)
+
+    def do_PUT(self):
+        self._dispatch(self._do_POST_entry)
+
+    def _do_POST_entry(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if not self.request_is_same_origin():
+            self.close_connection = True
+            self.send_json({'error': 'Cross-site request blocked'}, status=403)
+            return
+        if not self.validate_request_size(parsed.path):
+            return
+        # Read the body before taking the vault lock: a client that stalls
+        # mid-body can no longer hold every other request hostage.
+        self.body = self.read_body()
+        if self.body is None:
+            return
         # The active vault and index are process-global. Serialize mutations so
         # concurrent HTTP threads cannot interleave index/file commits.
         with VAULT_OPERATION_LOCK:
             return self._do_POST()
 
+    def b64_field(self, data: dict, key: str) -> bytes:
+        value = data.get(key)
+        if not isinstance(value, str):
+            raise ValueError(f"Missing {key}")
+        return base64.b64decode(value, validate=True)
+
+    def route_id(self, prefix: str, path: str) -> str:
+        return validate_encrypted_id(urllib.parse.unquote(path[len(prefix):]))
+
+    def session_payload(self) -> dict:
+        scan = header_scan_result()
+        try:
+            _, _, free_disk = shutil.disk_usage(VAULT_FOLDER)
+        except OSError:
+            free_disk = 0
+        return {
+            'version': VERSION,
+            'state': vault_state(),
+            'allow_downloads': ALLOW_DOWNLOADS,
+            'enable_remote_shutdown': ENABLE_REMOTE_SHUTDOWN,
+            'max_upload_bytes': MAX_UPLOAD_BYTES,
+            'idle_timeout_seconds': INACTIVITY_TIMEOUT_SECONDS,
+            'sealed': scan['sealed'] if scan else None,
+            'data_bytes': scan['bytes'] if scan else None,
+            'data_files': scan['files'] if scan else None,
+            'free_disk_bytes': free_disk,
+            'kdf': public_kdf_parameters(),
+        }
+
     def _do_POST(self):
-        global ACTIVE_FERNET, ACTIVE_DEK
         client_ip = self.client_address[0]
         parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
 
-        if not self.validate_request_size(parsed.path):
+        # ── Unauthenticated, loopback-only setup ──────────────────────────
+        if path == '/api/vault/initialize':
+            if not self.client_is_loopback() or vault_metadata_state(VAULT_FOLDER) != 'empty':
+                self.send_json({'success': False, 'error': 'A new vault can only be created on this computer, in an empty folder.'}, status=403)
+                return
+            try:
+                data = self.json_body()
+                envelope_bytes = canonical_envelope_bytes(data.get('envelope'))
+                index_bytes = self.b64_field(data, 'index')
+                require_v3_ciphertext(index_bytes, "Index")
+                verifier = str(data.get('verifier', ''))
+                if not re.fullmatch(r"[0-9a-f]{64}", verifier):
+                    raise ValueError("Invalid verifier")
+            except (ValueError, json.JSONDecodeError) as exc:
+                self.send_json({'success': False, 'error': str(exc)}, status=400)
+                return
+            os.makedirs(DATA_DIR, exist_ok=True)
+            atomic_write(KEY_ENVELOPE_PATH, envelope_bytes)
+            atomic_write(INDEX_PATH, index_bytes)
+            write_auth_record(verifier)
+            start_header_scan()
+            self.send_json({'success': True})
             return
-        
-        if parsed.path == '/login':
+
+        if path == '/api/vault/bootstrap':
+            if not self.client_is_loopback() or read_auth_record() is not None or vault_state() not in {'v1', 'v2', 'v3'}:
+                self.send_json({'success': False, 'error': 'Sign-in setup is only available on this computer, once.'}, status=403)
+                return
+            try:
+                write_auth_record(str(self.json_body().get('verifier', '')))
+            except (ValueError, json.JSONDecodeError) as exc:
+                self.send_json({'success': False, 'error': str(exc)}, status=400)
+                return
+            self.send_json({'success': True})
+            return
+
+        if path == '/login':
             allowed, remaining_sec = self.check_rate_limit(client_ip)
             if not allowed:
                 self.send_json({'success': False, 'error': f'Too many failed attempts. Locked out for {remaining_sec} seconds.'}, status=429)
                 return
-
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-            params = urllib.parse.parse_qs(body)
-            pwd = params.get('password', [''])[0]
-            if not LOGIN_KDF_SEMAPHORE.acquire(blocking=False):
-                self.send_json({'success': False, 'error': 'Server is busy processing login attempts. Try again shortly.'}, status=503)
-                return
             try:
-                success, msg = load_vault(pwd, allow_initialize=self.client_is_loopback())
-            finally:
-                LOGIN_KDF_SEMAPHORE.release()
-
-            accept_hdr = self.headers.get('Accept', '')
-            is_ajax = 'application/json' in accept_hdr or self.headers.get('X-Requested-With') == 'XMLHttpRequest'
-
-            if success:
-                if client_ip in FAILED_LOGINS: FAILED_LOGINS[client_ip] = {'count': 0, 'lockout_until': 0}
-                
-                new_session_token = secrets.token_hex(16)
-                csrf_token = secrets.token_hex(32)
-                ACTIVE_SESSIONS[new_session_token] = {
-                    'csrf': csrf_token, 'created': time.time(), 'last_seen': time.time()
-                }
-
-                if is_ajax:
-                    self.send_response(200)
-                    self.inject_security_headers()
-                    self.send_header('Set-Cookie', f'auth_session={new_session_token}; Path=/; Max-Age={SESSION_ABSOLUTE_TIMEOUT_SECONDS}; HttpOnly; Secure; SameSite=Strict')
-                    self.send_header('Set-Cookie', f'csrf_token={csrf_token}; Path=/; Max-Age={SESSION_ABSOLUTE_TIMEOUT_SECONDS}; Secure; SameSite=Strict')
-                    self.send_header('Content-Type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(json.dumps({'success': True}).encode('utf-8'))
-                else:
-                    self.send_response(302)
-                    self.inject_security_headers()
-                    self.send_header('Set-Cookie', f'auth_session={new_session_token}; Path=/; Max-Age={SESSION_ABSOLUTE_TIMEOUT_SECONDS}; HttpOnly; Secure; SameSite=Strict')
-                    self.send_header('Set-Cookie', f'csrf_token={csrf_token}; Path=/; Max-Age={SESSION_ABSOLUTE_TIMEOUT_SECONDS}; Secure; SameSite=Strict')
-                    self.send_header('Location', '/')
-                    self.end_headers()
-            else:
+                token = str(self.json_body().get('token', ''))
+            except (ValueError, json.JSONDecodeError):
+                token = ''
+            if not token_matches_verifier(token):
                 self.record_failed_login(client_ip)
-                if is_ajax:
-                    public_error = msg if vault_metadata_state(VAULT_FOLDER) in {'empty', 'damaged'} and self.client_is_loopback() else 'Access denied'
-                    self.send_json({'success': False, 'error': public_error}, status=401)
+                needs_setup = read_auth_record() is None and vault_state() in {'v1', 'v2', 'v3'}
+                self.send_json({'success': False, 'error': 'Open CryptHaven on this computer once to finish setup.' if needs_setup else 'Access denied',
+                                'needs_bootstrap': needs_setup}, status=401)
+                return
+            with FAILED_LOGINS_LOCK:
+                FAILED_LOGINS.pop(client_ip, None)
+            new_session_token = secrets.token_hex(32)
+            csrf_token = secrets.token_hex(32)
+            prune_sessions()
+            ACTIVE_SESSIONS[new_session_token] = {'csrf': csrf_token, 'created': time.time(), 'last_seen': time.time()}
+            global LAST_ACTIVITY_TIME
+            LAST_ACTIVITY_TIME = time.time()
+            body = json.dumps({'success': True}).encode('utf-8')
+            self.send_response(200)
+            self.inject_security_headers()
+            self.send_header('Set-Cookie', f'auth_session={new_session_token}; Path=/; Max-Age={SESSION_ABSOLUTE_TIMEOUT_SECONDS}; HttpOnly; Secure; SameSite=Strict')
+            self.send_header('Set-Cookie', f'csrf_token={csrf_token}; Path=/; Max-Age={SESSION_ABSOLUTE_TIMEOUT_SECONDS}; Secure; SameSite=Strict')
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        if not self.check_auth():
+            self.send_json({'error': 'Unauthorized'}, status=401)
+            return
+        if not self.validate_csrf():
+            self.send_json({'error': 'CSRF token invalid'}, status=403)
+            return
+
+        if path in {'/logout', '/api/vault/lock'}:
+            # Signs out every device. Keys only ever lived in the browsers.
+            lock_vault()
+            body = json.dumps({'success': True}).encode('utf-8')
+            self.send_response(200)
+            self.inject_security_headers()
+            self.send_header('Set-Cookie', 'auth_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict')
+            self.send_header('Set-Cookie', 'csrf_token=; Path=/; Max-Age=0; Secure; SameSite=Strict')
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+        rewriting = REWRITE_STATE.get("token") is not None
+        if rewriting and time.time() - REWRITE_STATE.get("touched", 0) > REWRITE_IDLE_TIMEOUT_SECONDS:
+            abort_rewrite()  # the browser doing the rewrite went away
+            rewriting = False
+        if rewriting and not path.startswith('/api/vault/rewrite/'):
+            if path in {'/api/vault/index', '/api/vault/delete', '/api/vault/quarantine', '/api/vault/password'} or path.startswith('/api/vault/blob/'):
+                self.send_json({'success': False, 'error': 'The vault is being re-encrypted. Try again when it finishes.'}, status=409)
+                return
+
+        try:
+            if path == '/api/vault/index' and self.command == 'PUT':
+                if vault_state() == 'v1':
+                    raise PermissionError('Migrate this legacy vault before making changes.')
+                expected = self.headers.get('If-Match', '')
+                if not expected or not secrets.compare_digest(expected, index_etag()):
+                    self.send_json({'success': False, 'error': 'The library changed on another device.', 'conflict': True}, status=409)
+                    return
+                require_v3_ciphertext(self.body, "Index")
+                atomic_write(INDEX_PATH, self.body)
+                self.send_json({'success': True, 'etag': index_etag()})
+                return
+
+            if path.startswith('/api/vault/blob/') and self.command == 'PUT':
+                if vault_state() == 'v1':
+                    raise PermissionError('Migrate this legacy vault before making changes.')
+                identifier = self.route_id('/api/vault/blob/', path)
+                require_v3_ciphertext(self.body, "Payload")
+                target = safe_vault_path(identifier)
+                if os.path.exists(target):
+                    self.send_json({'success': False, 'error': 'Identifier already exists'}, status=409)
+                    return
+                atomic_write(target, self.body)
+                self.send_json({'success': True, 'id': identifier})
+                return
+
+            if path == '/api/vault/delete':
+                identifiers = self.json_id_list(self.json_body(), 'ids')
+                removed = 0
+                for identifier in dict.fromkeys(identifiers):
+                    target = safe_vault_path(identifier)
+                    if os.path.isfile(target):
+                        _retry_sharing_violation(os.remove, target)
+                        removed += 1
+                self.send_json({'success': True, 'count': removed})
+                return
+
+            if path == '/api/vault/snapshot':
+                reason = str(self.json_body().get('reason', 'repair'))
+                if reason not in {'integrity', 'folder-delete', 'bulk-delete', 'repair'}:
+                    raise ValueError('Unknown snapshot reason')
+                bundle = create_recovery_bundle(reason)
+                self.send_json({'success': True, 'bundle': os.path.basename(bundle)})
+                return
+
+            if path == '/api/vault/quarantine':
+                identifiers = list(dict.fromkeys(self.json_id_list(self.json_body(), 'ids')))
+                if not identifiers:
+                    raise ValueError('Nothing to quarantine')
+                bundle = create_recovery_bundle('quarantine', {'quarantined': identifiers})
+                os.makedirs(os.path.join(bundle, 'data'), exist_ok=True)
+                moved = 0
+                for identifier in identifiers:
+                    source = safe_vault_path(identifier)
+                    if os.path.isfile(source):
+                        _retry_sharing_violation(os.replace, source, os.path.join(bundle, 'data', identifier))
+                        moved += 1
+                start_header_scan()
+                self.send_json({'success': True, 'count': moved, 'bundle': os.path.basename(bundle)})
+                return
+
+            if path == '/api/vault/password':
+                allowed, remaining_sec = self.check_rate_limit(client_ip)
+                if not allowed:
+                    self.send_json({'success': False, 'error': f'Too many failed attempts. Try again in {remaining_sec} seconds.'}, status=429)
+                    return
+                data = self.json_body()
+                if not token_matches_verifier(str(data.get('old_token', ''))):
+                    self.record_failed_login(client_ip)
+                    self.send_json({'success': False, 'error': 'Current password is incorrect.'}, status=403)
+                    return
+                if vault_state() == 'v1':
+                    raise PermissionError('Migrate this legacy vault before changing its password.')
+                envelope_bytes = canonical_envelope_bytes(data.get('envelope'))
+                verifier = str(data.get('verifier', ''))
+                if not re.fullmatch(r"[0-9a-f]{64}", verifier):
+                    raise ValueError('Invalid verifier')
+                # The previous envelope stays recoverable with the previous password.
+                create_recovery_bundle('password-change')
+                atomic_write(KEY_ENVELOPE_PATH, envelope_bytes)
+                write_auth_record(verifier)
+                for legacy_key_path in (SALT_PATH, DEK_PATH):
+                    if os.path.exists(legacy_key_path):
+                        _retry_sharing_violation(os.remove, legacy_key_path)
+                current = ACTIVE_SESSIONS.get(self.auth_session_token)
+                ACTIVE_SESSIONS.clear()
+                if current:
+                    ACTIVE_SESSIONS[self.auth_session_token] = current
+                self.send_json({'success': True})
+                return
+
+            if path == '/api/vault/rewrite/begin':
+                self.send_json({'success': True, 'token': begin_rewrite()})
+                return
+
+            if path.startswith('/api/vault/rewrite/'):
+                parts = path[len('/api/vault/rewrite/'):].split('/')
+                token = parts[0] if parts else ''
+                if len(parts) == 3 and parts[1] == 'blob' and self.command == 'PUT':
+                    stage_rewrite_blob(token, validate_encrypted_id(urllib.parse.unquote(parts[2])), self.body)
+                    self.send_json({'success': True})
+                    return
+                if len(parts) == 2 and parts[1] == 'commit':
+                    data = self.json_body()
+                    count = commit_rewrite(token, self.b64_field(data, 'index'), data.get('envelope'), str(data.get('verifier', '')))
+                    current = ACTIVE_SESSIONS.get(self.auth_session_token)
+                    ACTIVE_SESSIONS.clear()
+                    if current:
+                        ACTIVE_SESSIONS[self.auth_session_token] = current
+                    self.send_json({'success': True, 'count': count})
+                    return
+                if len(parts) == 2 and parts[1] == 'abort':
+                    abort_rewrite()
+                    self.send_json({'success': True})
+                    return
+
+            if path == '/api/admin/cloud_backup':
+                success, message, backup_path, count, copied_mb = perform_google_drive_backup()
+                if success:
+                    self.send_json({'success': True, 'message': message, 'path': backup_path, 'synced_count': count, 'copied_mb': copied_mb})
                 else:
-                    self.send_html(HTML_LOGIN.replace('id="err" class="err"></div>', 'id="err" class="err">Invalid Passcode</div>'), status=401)
+                    self.send_json({'success': False, 'error': message}, status=400)
+                return
+
+            if path == '/shutdown':
+                if not ENABLE_REMOTE_SHUTDOWN:
+                    self.send_json({'success': False, 'error': 'Remote shutdown is disabled. Set CRYPTHAVEN_ENABLE_SHUTDOWN=true to enable.'}, status=403)
+                    return
+                system_root = os.environ.get('SystemRoot', r'C:\Windows')
+                shutdown_exe = os.path.join(system_root, 'System32', 'shutdown.exe')
+                if not os.path.isfile(shutdown_exe):
+                    self.send_json({'success': False, 'error': 'Windows shutdown executable not found.'}, status=500)
+                    return
+                subprocess.Popen([shutdown_exe, '/s', '/t', '5'], shell=False)
+                print("--- RECEIVED REMOTE SHUTDOWN COMMAND ---")
+                self.send_json({'success': True, 'message': 'PC shutting down in 5 seconds...'})
+                return
+        except PermissionError as exc:
+            self.send_json({'success': False, 'error': str(exc)}, status=403)
+            return
+        except (ValueError, json.JSONDecodeError) as exc:
+            self.send_json({'success': False, 'error': str(exc)}, status=400)
+            return
+
+        self.send_json({'success': False, 'error': 'Not found'}, status=404)
+
+    def _do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+
+        if path in WEB_ASSETS:
+            self.send_asset(path)
+            return
+
+        if path in {'/', '/login'}:
+            # One page hosts both the lock screen and the gallery, so keys
+            # derived in the browser never have to survive a page navigation.
+            self.send_page('/')
+            return
+
+        if path == '/api/tls_status':
+            # Pre-login on purpose: lets a phone confirm the negotiated key
+            # exchange before a password is typed.
+            self.send_json(self.connection_tls_summary())
+            return
+
+        if path == '/api/vault/public':
+            state = vault_state()
+            self.send_json({
+                'state': state,
+                'kdf': public_kdf_parameters(),
+                'auth': 'ready' if read_auth_record() else ('setup' if state in {'v1', 'v2', 'v3'} else 'none'),
+                'local': self.client_is_loopback(),
+                'min_password_length': MIN_PASSWORD_LENGTH,
+            })
+            return
+
+        if path == '/api/vault/bootstrap':
+            if not self.client_is_loopback() or read_auth_record() is not None:
+                self.send_json({'error': 'Not available'}, status=403)
+                return
+            state = vault_state()
+            material = {'state': state}
+            if state == 'v3':
+                with open(KEY_ENVELOPE_PATH, 'r', encoding='utf-8') as handle:
+                    material['envelope'] = json.load(handle)
+            elif state == 'v2':
+                with open(DEK_PATH, 'rb') as handle:
+                    material['wrapped_dek'] = base64.b64encode(handle.read()).decode('ascii')
+            elif state == 'v1':
+                with open(INDEX_PATH, 'rb') as handle:
+                    material['index'] = base64.b64encode(handle.read()).decode('ascii')
+            else:
+                self.send_json({'error': 'No vault to set up'}, status=404)
+                return
+            self.send_json(material)
             return
 
         if not self.check_auth():
             self.send_json({'error': 'Unauthorized'}, status=401)
             return
 
-        # CSRF validation for state-changing requests
-        if not self.validate_csrf():
-            self.send_json({'error': 'CSRF token invalid'}, status=403)
+        if path == '/api/session':
+            self.send_json(self.session_payload())
             return
 
-        if parsed.path == '/logout':
-            ACTIVE_SESSIONS.pop(self.auth_session_token, None)
-            self.send_response(200)
-            self.inject_security_headers()
-            self.send_header('Set-Cookie', 'auth_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict')
-            self.send_header('Set-Cookie', 'csrf_token=; Path=/; Max-Age=0; Secure; SameSite=Strict')
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(json.dumps({'success': True, 'message': 'Logged out!'}).encode('utf-8'))
-            return
-
-        if parsed.path == '/api/admin/integrity/repair':
-            try:
-                length = int(self.headers.get('Content-Length', 0))
-                body = self.rfile.read(length).decode('utf-8') if length > 0 else '{}'
-                request = json.loads(body)
-                result = repair_vault_integrity(request.get('action'), request.get('enc_ids'))
-                self.send_json(result)
-            except (ValueError, TypeError, json.JSONDecodeError) as exc:
-                self.send_json({'success': False, 'error': str(exc)}, status=400)
-            except Exception as exc:
-                self.send_json({'success': False, 'error': f'Integrity repair failed: {exc}'}, status=500)
-            return
-
-        if parsed.path == '/api/admin/cloud_backup':
-            success, message, path, count, copied_mb = perform_google_drive_backup()
-            if success:
-                self.send_json({
-                    'success': True,
-                    'message': message,
-                    'path': path,
-                    'synced_count': count,
-                    'copied_mb': copied_mb
-                })
+        if path == '/api/vault/keys':
+            state = vault_state()
+            if state == 'v3':
+                with open(KEY_ENVELOPE_PATH, 'r', encoding='utf-8') as handle:
+                    self.send_json({'state': state, 'envelope': json.load(handle)})
+            elif state == 'v2':
+                with open(DEK_PATH, 'rb') as handle:
+                    self.send_json({'state': state, 'wrapped_dek': base64.b64encode(handle.read()).decode('ascii')})
             else:
-                self.send_json({'success': False, 'error': message}, status=400)
+                self.send_json({'state': state})
             return
 
-        if parsed.path == '/api/folders/create':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-            params = urllib.parse.parse_qs(body)
-            parent_sub = params.get('parent_folder', [''])[0].strip().replace('\\', '/').strip('/')
-            folder_name = params.get('folder_name', [''])[0].strip().replace('\\', '/').strip('/')
-            
-            if not folder_name or '/' in folder_name or '..' in folder_name:
-                self.send_json({'success': False, 'error': 'Invalid folder name.'}, status=400)
-                return
-
-            full_folder_path = f"{parent_sub}/{folder_name}" if parent_sub else folder_name
-
-            existing_folders = set(item['subfolder'].lower() for item in DECRYPTED_INDEX if item['subfolder'])
-            if full_folder_path.lower() in existing_folders:
-                self.send_json({'success': False, 'error': f"A folder named '{full_folder_path}' already exists!"}, status=400)
-                return
-
-            placeholder_id = f"enc_folder_{secrets.token_hex(16)}.enc"
-            DECRYPTED_INDEX.append({
-                "enc_id": placeholder_id,
-                "name": ".folder_placeholder",
-                "subfolder": full_folder_path,
-                "rel_path": f"{full_folder_path}/.folder_placeholder",
-                "size": 0,
-                "is_video": False,
-                "is_live_photo": False,
-                "mtime": time.time(),
-                "starred": False
-            })
-            save_index()
-            self.send_json({'success': True, 'folder': full_folder_path})
+        if path == '/api/vault/index':
+            with open(INDEX_PATH, 'rb') as handle:
+                data = handle.read()
+            self.send_bytes(data, 'application/octet-stream',
+                            extra_headers={'ETag': '"' + hashlib.sha256(data).hexdigest() + '"'})
             return
 
-        if parsed.path == '/api/folders/rename':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-            params = urllib.parse.parse_qs(body)
-            old_folder = params.get('old_folder', [''])[0].strip().replace('\\', '/').strip('/')
-            new_name = params.get('new_name', [''])[0].strip().replace('\\', '/').strip('/')
-
-            if not old_folder or not new_name or '/' in new_name or '..' in new_name:
-                self.send_json({'success': False, 'error': 'Invalid folder rename request'}, status=400)
-                return
-
-            parent_dir = os.path.dirname(old_folder)
-            new_folder_path = f"{parent_dir}/{new_name}" if parent_dir else new_name
-
-            existing_folders = set(item['subfolder'].lower() for item in DECRYPTED_INDEX if item['subfolder'])
-            if new_folder_path.lower() in existing_folders and new_folder_path.lower() != old_folder.lower():
-                self.send_json({'success': False, 'error': f"Target folder '{new_folder_path}' already exists!"}, status=400)
-                return
-
-            updated_count = 0
-            for item in DECRYPTED_INDEX:
-                if item['subfolder'] == old_folder:
-                    item['subfolder'] = new_folder_path
-                    item['rel_path'] = f"{new_folder_path}/{item['name']}"
-                    updated_count += 1
-                elif item['subfolder'].startswith(old_folder + '/'):
-                    suffix = item['subfolder'][len(old_folder):]
-                    item['subfolder'] = new_folder_path + suffix
-                    item['rel_path'] = f"{new_folder_path}{suffix}/{item['name']}"
-                    updated_count += 1
-
-            if updated_count > 0: save_index()
-            self.send_json({'success': True, 'old': old_folder, 'new': new_folder_path, 'updated': updated_count})
-            return
-
-        if parsed.path == '/api/folders/delete':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-            params = urllib.parse.parse_qs(body)
-            target_folder = params.get('folder_path', [''])[0].strip().replace('\\', '/').strip('/')
-            delete_mode = params.get('mode', ['keep_files'])[0]
-
-            if not target_folder:
-                self.send_json({'success': False, 'error': 'Invalid folder path'}, status=400)
-                return
-
-            items_to_modify = [item for item in DECRYPTED_INDEX if item['subfolder'] == target_folder or item['subfolder'].startswith(target_folder + '/')]
-
-            if delete_mode == 'delete_files':
-                commit_item_deletions(items_to_modify)
-            else:
-                for item in items_to_modify:
-                    item['subfolder'] = ''
-                    item['rel_path'] = item['name']
-                save_index()
-            self.send_json({'success': True, 'folder': target_folder, 'mode': delete_mode, 'count': len(items_to_modify)})
-            return
-
-        if parsed.path == '/api/file/star':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-            params = urllib.parse.parse_qs(body)
-            enc_id = params.get('enc_id', [''])[0]
-            
-            item = next((x for x in DECRYPTED_INDEX if x['enc_id'] == enc_id), None)
-            if item:
-                item['starred'] = not item.get('starred', False)
-                save_index()
-                self.send_json({'success': True, 'enc_id': enc_id, 'starred': item['starred']})
-                return
-            self.send_json({'success': False, 'error': 'File not found'}, status=404)
-            return
-
-        if parsed.path == '/api/file/move':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-            params = urllib.parse.parse_qs(body)
-            enc_id = params.get('enc_id', [''])[0]
-            target_sub = params.get('target_subfolder', [''])[0].strip().replace('\\', '/').strip('/')
-            if target_sub in ['.', '..', '__UNCATEGORIZED__', '__ALL__']: target_sub = ''
-
-            item = next((x for x in DECRYPTED_INDEX if x['enc_id'] == enc_id), None)
-            if item:
-                item['subfolder'] = target_sub
-                item['rel_path'] = f"{target_sub}/{item['name']}" if target_sub else item['name']
-                save_index()
-                self.send_json({'success': True, 'enc_id': enc_id})
-                return
-            self.send_json({'success': False, 'error': 'File not found'}, status=404)
-            return
-
-        if parsed.path == '/api/file/delete':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-            params = urllib.parse.parse_qs(body)
-            enc_id = params.get('enc_id', [''])[0]
-
-            item = next((x for x in DECRYPTED_INDEX if x['enc_id'] == enc_id), None)
-            if item:
-                commit_item_deletions([item])
-                self.send_json({'success': True, 'enc_id': enc_id})
-                return
-            self.send_json({'success': False, 'error': 'File not found'}, status=404)
-            return
-
-        # 1-Click Cryptographic SHA-256 Hash Duplicate Cleaner (Zero False-Positives Guarantee!)
-        if parsed.path == '/api/admin/auto_clean_all_duplicates':
-            if not ACTIVE_DEK and not ACTIVE_FERNET:
-                self.send_json({'success': False, 'error': 'Vault locked'}, status=401)
-                return
-
-            hash_map = defaultdict(list)
-            for item in DECRYPTED_INDEX:
-                if item['name'].startswith('.'): continue
-                enc_fpath = os.path.join(DATA_DIR, item['enc_id'])
-                if os.path.exists(enc_fpath):
-                    try:
-                        with open(enc_fpath, 'rb') as ef: ciphertext = ef.read()
-                        plaintext = vault_decrypt(ciphertext, ACTIVE_DEK, fernet_fallback=ACTIVE_FERNET, context=f"media:{item['enc_id']}") if ACTIVE_DEK else ACTIVE_FERNET.decrypt(ciphertext)
-                        content_hash = hashlib.sha256(plaintext).hexdigest()
-                        hash_map[content_hash].append(item)
-                    except Exception:
-                        pass
-
-            to_remove = []
-            deleted_count = 0
-            freed_bytes = 0
-
-            for chash, items in hash_map.items():
-                if len(items) > 1:
-                    items.sort(key=lambda x: x.get('mtime', 0))
-                    for extra_item in items[1:]:
-                        to_remove.append(extra_item)
-                        deleted_count += 1
-                        freed_bytes += extra_item['size']
-
-            if deleted_count > 0:
-                commit_item_deletions(to_remove)
-
-            self.send_json({
-                'success': True,
-                'deleted_count': deleted_count,
-                'freed_mb': f"{freed_bytes / (1024*1024):.2f} MB",
-                'freed_gb': f"{freed_bytes / (1024*1024*1024):.2f} GB"
-            })
-            return
-
-        if parsed.path == '/api/files/bulk_move':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-            data = json.loads(body)
-            enc_ids = data.get('enc_ids', [])
-            target_sub = data.get('target_subfolder', '').strip().replace('\\', '/').strip('/')
-            if target_sub in ['.', '..', '__UNCATEGORIZED__', '__ALL__']: target_sub = ''
-
-            moved_count = 0
-            for item in DECRYPTED_INDEX:
-                if item['enc_id'] in enc_ids:
-                    item['subfolder'] = target_sub
-                    item['rel_path'] = f"{target_sub}/{item['name']}" if target_sub else item['name']
-                    moved_count += 1
-
-            if moved_count > 0: save_index()
-            self.send_json({'success': True, 'count': moved_count})
-            return
-
-        if parsed.path == '/api/files/bulk_delete':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-            data = json.loads(body)
-            enc_ids = data.get('enc_ids', [])
-
-            to_remove = [item for item in DECRYPTED_INDEX if item['enc_id'] in enc_ids]
-            deleted_count = commit_item_deletions(to_remove)
-            self.send_json({'success': True, 'count': deleted_count})
-            return
-
-        if parsed.path == '/api/files/bulk_star':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-            data = json.loads(body)
-            enc_ids = data.get('enc_ids', [])
-            starred = data.get('starred', True)
-
-            updated_count = 0
-            for item in DECRYPTED_INDEX:
-                if item['enc_id'] in enc_ids:
-                    item['starred'] = starred
-                    updated_count += 1
-
-            if updated_count > 0: save_index()
-            self.send_json({'success': True, 'count': updated_count})
-            return
-
-        if parsed.path == '/api/upload':
-            content_type = self.headers.get('Content-Type', '')
-            length = int(self.headers.get('Content-Length', 0))
-            
-            if 'multipart/form-data' in content_type and 'boundary=' in content_type and length > 0:
-                boundary = content_type.split("boundary=", 1)[1].strip().strip('"').encode('utf-8')
-                raw_body = self.rfile.read(length)
-
-                parts = raw_body.split(b'--' + boundary)
-                subfolder = ""
-                filename = ""
-                file_bytes = b""
-
-                for part in parts:
-                    if b'name="subfolder"' in part:
-                        subfolder = part.split(b'\r\n\r\n')[1].rstrip(b'\r\n').decode('utf-8')
-                    elif b'name="file";' in part:
-                        headers_part, content_part = part.split(b'\r\n\r\n', 1)
-                        content_part = content_part.rsplit(b'\r\n', 1)[0]
-                        
-                        header_lines = headers_part.decode('utf-8', errors='ignore').split('\r\n')
-                        for line in header_lines:
-                            if 'filename="' in line:
-                                filename = line.split('filename="')[1].split('"')[0]
-                        file_bytes = content_part
-
-                if len(file_bytes) > MAX_UPLOAD_BYTES:
-                    self.send_json({'success': False, 'error': 'Uploaded file exceeds configured limit.'}, status=413)
-                    return
-
-                if filename and file_bytes and (ACTIVE_DEK or ACTIVE_FERNET):
-                    try:
-                        filename = validate_filename(filename)
-                        clean_sub = normalize_subfolder(subfolder)
-                    except ValueError as exc:
-                        self.send_json({'success': False, 'error': str(exc)}, status=400)
-                        return
-
-                    enc_id = f"enc_{secrets.token_hex(16)}.enc"
-                    enc_fpath = safe_vault_path(enc_id)
-
-                    ciphertext = vault_encrypt(file_bytes, ACTIVE_DEK, context=f"media:{enc_id}") if ACTIVE_DEK else ACTIVE_FERNET.encrypt(file_bytes)
-                    atomic_write(enc_fpath, ciphertext)
-
-                    ext = os.path.splitext(filename)[1].lower()
-                    is_video = ext in ['.mov', '.mp4', '.m4v', '.avi']
-                    rel_path = f"{clean_sub}/{filename}" if clean_sub else filename
-                    item_meta = {
-                        "enc_id": enc_id,
-                        "name": filename,
-                        "subfolder": clean_sub,
-                        "rel_path": rel_path,
-                        "size": len(file_bytes),
-                        "is_video": is_video,
-                        "is_live_photo": False,
-                        "mtime": time.time(),
-                        "starred": False,
-                        "enc_thumb_id": None
-                    }
-
-                    try:
-                        DECRYPTED_INDEX.append(item_meta)
-                        save_index()
-                    except Exception:
-                        if item_meta in DECRYPTED_INDEX:
-                            DECRYPTED_INDEX.remove(item_meta)
-                        try:
-                            os.remove(enc_fpath)
-                        except OSError:
-                            pass
-                        raise
-
-                    self.send_json({'success': True, 'name': filename, 'enc_id': enc_id})
-                    return
-
-            self.send_json({'success': False, 'error': 'Invalid upload payload'}, status=400)
-            return
-
-        if parsed.path == '/api/admin/change_password':
-            length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-            params = urllib.parse.parse_qs(body)
-            old_pwd = params.get('old_password', [''])[0]
-            new_pwd = params.get('new_password', [''])[0]
-
-            if not old_pwd or not new_pwd:
-                self.send_json({'success': False, 'error': 'Both old and new passwords are required.'}, status=400)
-                return
-
-            if len(new_pwd) < MIN_PASSWORD_LENGTH:
-                self.send_json({'success': False, 'error': f'New password must be at least {MIN_PASSWORD_LENGTH} characters.'}, status=400)
-                return
-
-            if not ACTIVE_DEK and not ACTIVE_FERNET:
-                self.send_json({'success': False, 'error': 'Vault is locked.'}, status=401)
-                return
-
-            if ACTIVE_DEK:
-                try:
-                    change_vault_password(old_pwd, new_pwd)
-                except Exception:
-                    self.send_json({'success': False, 'error': 'Current password is incorrect.'}, status=403)
-                    return
-                self.send_json({'success': True, 'message': 'Master password changed successfully!'})
-            else:
-                # Legacy Fernet vault — verify by attempting decrypt
-                try:
-                    with open(SALT_PATH, 'rb') as sf:
-                        old_salt = sf.read()
-                    old_key = derive_key(old_pwd, old_salt)
-                    test_fernet = Fernet(old_key)
-                    with open(INDEX_PATH, 'rb') as idx_f:
-                        test_fernet.decrypt(idx_f.read())
-                except Exception:
-                    self.send_json({'success': False, 'error': 'Current password is incorrect.'}, status=403)
-                    return
-
-                self.send_json({'success': False, 'error': 'Please migrate this v1 vault to v3 before changing its password.'}, status=400)
-            return
-
-        if parsed.path == '/api/admin/migrate_vault':
-            source_version = active_vault_format_version()
-            if source_version not in (1, 2):
-                self.send_json({'success': False, 'error': 'No v1 or v2 vault to migrate (already v3 or vault locked).'}, status=400)
-                return
-
+        if path.startswith('/api/vault/blob/'):
             try:
-                length = int(self.headers.get('Content-Length', 0))
-                body = self.rfile.read(length).decode('utf-8') if length > 0 else ""
-                params = urllib.parse.parse_qs(body)
-                password = params.get('password', [''])[0]
-
-                if not password:
-                    self.send_json({'success': False, 'error': 'Password required for migration.'}, status=400)
-                    return
-                migrated_count = migrate_vault_to_v3(password)
-
-                self.send_json({
-                    'success': True,
-                    'message': f'Vault migrated transactionally from v{source_version} to context-bound v3! {migrated_count} media files re-encrypted.',
-                    'source_version': source_version,
-                    'target_version': 3,
-                    'migrated_count': migrated_count
-                })
-
-            except Exception as e:
-                self.send_json({'success': False, 'error': f'Migration failed: {e}'}, status=500)
-            return
-
-        if parsed.path == '/api/admin/export_vault':
-            if not ALLOW_DOWNLOADS:
-                self.send_json({'success': False, 'error': 'Decrypted media export is disabled for this vault session.'}, status=403)
+                identifier = self.route_id('/api/vault/blob/', path)
+                with open(safe_vault_path(identifier), 'rb') as handle:
+                    data = handle.read()
+            except (ValueError, FileNotFoundError):
+                self.send_status(404)
                 return
-
-            export_dir = os.path.join(VAULT_FOLDER, "Exported_Decrypted_Media")
-            os.makedirs(export_dir, exist_ok=True)
-
-            exported_count = 0
-            if (ACTIVE_DEK or ACTIVE_FERNET) and DECRYPTED_INDEX:
-                for item in DECRYPTED_INDEX:
-                    if item['name'].startswith('.'): continue
-                    enc_fpath = os.path.join(DATA_DIR, item['enc_id'])
-                    if os.path.exists(enc_fpath):
-                        try:
-                            with open(enc_fpath, 'rb') as ef: ciphertext = ef.read()
-                            plaintext = vault_decrypt(ciphertext, ACTIVE_DEK, fernet_fallback=ACTIVE_FERNET, context=f"media:{item['enc_id']}") if ACTIVE_DEK else ACTIVE_FERNET.decrypt(ciphertext)
-
-                            clean_subfolder = normalize_subfolder(item.get('subfolder', ''))
-                            safe_name = validate_filename(item['name'])
-                            sub_dir = safe_child_path(export_dir, *clean_subfolder.split('/')) if clean_subfolder else export_dir
-                            os.makedirs(sub_dir, exist_ok=True)
-                            out_p = safe_child_path(sub_dir, safe_name)
-
-                            atomic_write(out_p, plaintext)
-                            exported_count += 1
-                        except Exception as e:
-                            print(f"Export error for {item['name']}: {e}")
-
-            self.send_json({'success': True, 'count': exported_count, 'path': export_dir})
+            self.send_bytes(data, 'application/octet-stream')
             return
 
-        if parsed.path == '/shutdown':
-            if not ENABLE_REMOTE_SHUTDOWN:
-                self.send_json({'success': False, 'error': 'Remote shutdown is disabled. Set CRYPTHAVEN_ENABLE_SHUTDOWN=true to enable.'}, status=403)
-                return
-            system_root = os.environ.get('SystemRoot', r'C:\Windows')
-            shutdown_exe = os.path.join(system_root, 'System32', 'shutdown.exe')
-            if not os.path.isfile(shutdown_exe):
-                self.send_json({'success': False, 'error': 'Windows shutdown executable not found.'}, status=500)
-                return
-            try:
-                subprocess.Popen([shutdown_exe, '/s', '/t', '5'], shell=False)
-            except OSError as exc:
-                self.send_json({'success': False, 'error': f'Unable to schedule shutdown: {exc}'}, status=500)
-                return
-            print("--- RECEIVED REMOTE SHUTDOWN COMMAND ---")
-            self.send_json({'success': True, 'message': 'PC shutting down in 5 seconds...'})
+        if path == '/api/vault/inventory':
+            inventory = vault_inventory()
+            inventory['index_format'] = _payload_marker(INDEX_PATH) if os.path.exists(INDEX_PATH) else None
+            inventory['state'] = vault_state()
+            self.send_json(inventory)
             return
 
-    def do_GET(self):
-        parsed = urllib.parse.urlparse(self.path)
-        
-        if parsed.path == '/login':
-            self.send_html(HTML_LOGIN)
+        if path == '/api/vault/seal':
+            scan = header_scan_result(wait=30)
+            self.send_json(scan or {'sealed': None})
             return
 
-        if parsed.path == '/api/tls_status':
-            # Pre-login on purpose: lets a phone confirm the negotiated key
-            # exchange before a password is typed. Reports only this
-            # connection's TLS parameters and the server policy.
-            self.send_json(self.connection_tls_summary())
-            return
+        self.send_status(404)
+
+
+BRAND_STOPS = ((0.0, (94, 208, 250)), (0.42, (29, 143, 230)), (0.78, (59, 91, 219)), (1.0, (76, 63, 209)))
+
+
+def _brand_colour(t: float) -> tuple:
+    for (t0, c0), (t1, c1) in zip(BRAND_STOPS, BRAND_STOPS[1:]):
+        if t <= t1:
+            k = (t - t0) / (t1 - t0) if t1 > t0 else 0
+            return tuple(round(a + (b - a) * k) for a, b in zip(c0, c1))
+    return BRAND_STOPS[-1][1]
+
+
+def draw_brand_mark(size: int, rounded: bool = True) -> Image.Image:
+    """Render the CryptHaven mark: gradient tile with a padlock whose body frames a photo."""
+    supersample = 4
+    canvas = size * supersample
+    seed = Image.new('RGB', (64, 64))
+    seed.putdata([_brand_colour((x * 0.85 + y * 1.15) / 126) for y in range(64) for x in range(64)])
+    background = seed.resize((canvas, canvas), Image.BICUBIC).convert('RGBA')
+    tile_mask = Image.new('L', (canvas, canvas), 0)
+    if rounded:
+        ImageDraw.Draw(tile_mask).rounded_rectangle((0, 0, canvas - 1, canvas - 1), radius=int(canvas * 0.225), fill=255)
+    else:
+        ImageDraw.Draw(tile_mask).ellipse((0, 0, canvas - 1, canvas - 1), fill=255)
+    glyph = Image.new('L', (canvas, canvas), 0)
+    draw = ImageDraw.Draw(glyph)
+    unit = canvas * 0.66 / 64
+    offset = canvas * 0.17
+
+    def p(x, y):
+        return (offset + x * unit, offset + y * unit)
+
+    stroke = 5.2 * unit
+    outer = 9.5 * unit + stroke / 2
+    cx, cy = p(32, 21.5)
+    draw.arc((cx - outer, cy - outer, cx + outer, cy + outer), 180, 360, fill=255, width=round(stroke))
+    for leg_x in (22.5, 41.5):
+        x0, y0 = p(leg_x - 2.6, 21.5)
+        x1, y1 = p(leg_x + 2.6, 30)
+        draw.rectangle((x0, y0, x1, y1), fill=255)
+    draw.rounded_rectangle((*p(13, 26), *p(51, 55)), radius=6 * unit, fill=255)
+    draw.polygon([p(18.5, 50.5), p(46, 50.5), p(37.7, 37.5), p(32.1, 44.9), p(27.9, 39.7)], fill=0)
+    sx, sy = p(41.6, 33.3)
+    draw.ellipse((sx - 2.9 * unit, sy - 2.9 * unit, sx + 2.9 * unit, sy + 2.9 * unit), fill=0)
+    white = Image.new('RGBA', (canvas, canvas), (255, 255, 255, 255))
+    background.paste(white, mask=glyph)
+    background.putalpha(tile_mask)
+    return background.resize((size, size), Image.LANCZOS)
 
-        if parsed.path == '/api/vault_status':
-            is_init = is_valid_vault(VAULT_FOLDER)
-            format_version = active_vault_format_version()
-            self.send_json({
-                'initialized': is_init,
-                'allow_downloads': ALLOW_DOWNLOADS,
-                'is_legacy': format_version == 1,
-                'vault_format_version': format_version,
-                'migration_available': format_version in (1, 2)
-            })
-            return
-
-        if not self.check_auth():
-            if parsed.path.startswith('/api/'):
-                self.send_json({'error': 'Unauthorized'}, status=401)
-                return
-            self.send_response(302)
-            self.send_header('Location', '/login')
-            self.end_headers()
-            return
-
-        if parsed.path == '/':
-            self.send_html(HTML_GALLERY)
-            return
-
-        if parsed.path == '/api/folders':
-            folder_counts = defaultdict(int)
-            for item in DECRYPTED_INDEX:
-                if item['name'].startswith('.'): continue
-                folder_counts[item['subfolder']] += 1
-
-            subfolders = set(item['subfolder'] for item in DECRYPTED_INDEX if item['subfolder'])
-            
-            folder_list = [
-                {"name": "🌐 All Media", "path": "__ALL__", "count": sum(folder_counts.values())},
-                {"name": "📂 Uncategorized", "path": "__UNCATEGORIZED__", "count": folder_counts['']},
-                {"name": "⭐ Favorites", "path": "__FAVORITES__", "count": sum(1 for item in DECRYPTED_INDEX if item.get('starred'))}
-            ]
-            
-            for sf in sorted(subfolders):
-                folder_list.append({"name": sf, "path": sf, "count": folder_counts[sf]})
-                
-            self.send_json({'folders': folder_list})
-            return
-
-        if parsed.path == '/api/files':
-            query = urllib.parse.parse_qs(parsed.query)
-            target_sub = query.get('subfolder', ['__ALL__'])[0].strip().replace('\\', '/').strip('/')
-            sort_by = query.get('sort', ['newest'])[0]
-            search_query = query.get('q', [''])[0].lower().strip()
-
-            filtered_files = []
-            for idx_id, item in enumerate(DECRYPTED_INDEX):
-                if item['name'].startswith('.'): continue
-
-                if target_sub == '__FAVORITES__':
-                    if not item.get('starred', False): continue
-                elif target_sub == '__UNCATEGORIZED__':
-                    if item['subfolder'] != '': continue
-                elif target_sub != '__ALL__':
-                    if item['subfolder'] != target_sub: continue
-
-                if search_query and search_query not in item['name'].lower():
-                    continue
-
-                sub = item.get('subfolder', '')
-                if sub is None: sub = ''
-                filtered_files.append({
-                    'idx': idx_id,
-                    'name': item.get('name', ''),
-                    'enc_id': item.get('enc_id', ''),
-                    'subfolder': sub,
-                    'size': f"{item.get('size', 0) / (1024*1024):.2f} MB",
-                    'raw_size': item.get('size', 0),
-                    'is_video': item.get('is_video', False),
-                    'is_live_photo': item.get('is_live_photo', False),
-                    'mtime': item.get('mtime', 0),
-                    'starred': item.get('starred', False)
-                })
-
-            if sort_by == 'newest': filtered_files.sort(key=lambda x: x['mtime'], reverse=True)
-            elif sort_by == 'oldest': filtered_files.sort(key=lambda x: x['mtime'])
-            elif sort_by == 'size_desc': filtered_files.sort(key=lambda x: x['raw_size'], reverse=True)
-            elif sort_by == 'size_asc': filtered_files.sort(key=lambda x: x['raw_size'])
-            elif sort_by == 'name': filtered_files.sort(key=lambda x: x['name'].lower())
-
-            self.send_json({'files': filtered_files, 'total': len(filtered_files), 'subfolder': target_sub})
-            return
-
-        # Cryptographic SHA-256 Hash Duplicate Scanner
-        if parsed.path == '/api/admin/integrity':
-            try:
-                self.send_json(scan_vault_integrity())
-            except Exception as exc:
-                self.send_json({'success': False, 'error': f'Integrity scan failed: {exc}'}, status=500)
-            return
-
-        if parsed.path == '/api/admin/duplicates':
-            if not ACTIVE_DEK and not ACTIVE_FERNET:
-                self.send_json({'success': False, 'error': 'Vault locked'}, status=401)
-                return
-
-            query = urllib.parse.parse_qs(parsed.query)
-            limit_param = query.get('limit', ['500'])[0]
-
-            hash_map = defaultdict(list)
-            for item in DECRYPTED_INDEX:
-                if item['name'].startswith('.'): continue
-                enc_fpath = os.path.join(DATA_DIR, item['enc_id'])
-                if os.path.exists(enc_fpath):
-                    try:
-                        with open(enc_fpath, 'rb') as ef: ciphertext = ef.read()
-                        plaintext = vault_decrypt(ciphertext, ACTIVE_DEK, fernet_fallback=ACTIVE_FERNET, context=f"media:{item['enc_id']}") if ACTIVE_DEK else ACTIVE_FERNET.decrypt(ciphertext)
-                        chash = hashlib.sha256(plaintext).hexdigest()
-                        hash_map[chash].append({
-                            'enc_id': item['enc_id'],
-                            'name': item['name'],
-                            'size': item['size'],
-                            'size_mb': f"{item['size']/(1024*1024):.2f} MB",
-                            'subfolder': item['subfolder'],
-                            'is_video': item['is_video'],
-                            'is_live_photo': item.get('is_live_photo', False),
-                            'mtime': item.get('mtime', 0)
-                        })
-                    except Exception:
-                        pass
-
-            duplicate_groups = []
-            total_waste_bytes = 0
-            for chash, items in hash_map.items():
-                if len(items) > 1:
-                    items.sort(key=lambda x: x['mtime'])
-                    sz = items[0]['size']
-                    duplicate_groups.append({
-                        'size_raw': sz,
-                        'size_formatted': f"{sz/(1024*1024):.2f} MB",
-                        'copies_count': len(items),
-                        'items': items
-                    })
-                    total_waste_bytes += sz * (len(items) - 1)
-
-            duplicate_groups.sort(key=lambda x: x['size_raw'], reverse=True)
-            res_groups = duplicate_groups if limit_param == 'all' else duplicate_groups[:int(limit_param)]
-
-            self.send_json({
-                'groups_count': len(duplicate_groups),
-                'displayed_count': len(res_groups),
-                'potential_waste_mb': f"{total_waste_bytes / (1024*1024):.2f} MB",
-                'potential_waste_gb': f"{total_waste_bytes / (1024*1024*1024):.2f} GB",
-                'duplicate_groups': res_groups
-            })
-            return
-
-        if parsed.path == '/api/admin/stats':
-            total_size = 0
-            photos_count = 0
-            videos_count = 0
-            starred_count = 0
-            size_map = {}
-            duplicates_count = 0
-
-            for item in DECRYPTED_INDEX:
-                if item['name'].startswith('.'): continue
-                total_size += item['size']
-                if item['is_video']: videos_count += 1
-                else: photos_count += 1
-                if item.get('starred'): starred_count += 1
-
-                sz = item['size']
-                size_map[sz] = size_map.get(sz, 0) + 1
-
-            for sz, cnt in size_map.items():
-                if cnt > 1: duplicates_count += (cnt - 1)
-
-            total_disk, used_disk, free_disk = shutil.disk_usage(VAULT_FOLDER)
-            gdrive_found = find_google_drive_folder() is not None
-            format_version = active_vault_format_version()
-
-            self.send_json({
-                'total_files': len(DECRYPTED_INDEX),
-                'total_vault_mb': f"{total_size / (1024*1024):.2f} MB",
-                'total_vault_gb': f"{total_size / (1024*1024*1024):.2f} GB",
-                'photos_count': photos_count,
-                'videos_count': videos_count,
-                'starred_count': starred_count,
-                'potential_duplicates': duplicates_count,
-                'free_disk_gb': f"{free_disk / (1024*1024*1024):.2f} GB",
-                'gdrive_available': gdrive_found,
-                'enable_remote_shutdown': ENABLE_REMOTE_SHUTDOWN,
-                'is_legacy': format_version == 1,
-                'vault_format_version': format_version,
-                'migration_available': format_version in (1, 2)
-            })
-            return
-
-        if parsed.path.startswith('/thumb/'):
-            enc_id = urllib.parse.unquote(parsed.path[7:])
-            if '?' in enc_id: enc_id = enc_id.split('?')[0]
-            
-            item = next((x for x in DECRYPTED_INDEX if x['enc_id'] == enc_id), None)
-            
-            if item and item.get('enc_thumb_id'):
-                enc_thumb_path = os.path.join(DATA_DIR, item['enc_thumb_id'])
-                if os.path.exists(enc_thumb_path) and (ACTIVE_DEK or ACTIVE_FERNET):
-                    try:
-                        with open(enc_thumb_path, 'rb') as ef: ciphertext = ef.read()
-                        thumb_bytes = vault_decrypt(ciphertext, ACTIVE_DEK, fernet_fallback=ACTIVE_FERNET, context=f"thumb:{item['enc_thumb_id']}") if ACTIVE_DEK else ACTIVE_FERNET.decrypt(ciphertext)
-                        self.send_bytes(thumb_bytes, 'image/jpeg')
-                        return
-                    except Exception: pass
-
-            try:
-                enc_file_path = safe_vault_path(enc_id)
-            except ValueError:
-                self.send_json({'error': 'Invalid path'}, status=404)
-                return
-            if os.path.exists(enc_file_path) and (ACTIVE_DEK or ACTIVE_FERNET):
-                try:
-                    with open(enc_file_path, 'rb') as ef: ciphertext = ef.read()
-                    plaintext = vault_decrypt(ciphertext, ACTIVE_DEK, fernet_fallback=ACTIVE_FERNET, context=f"media:{enc_id}") if ACTIVE_DEK else ACTIVE_FERNET.decrypt(ciphertext)
-                    
-                    with Image.open(io.BytesIO(plaintext)) as img:
-                        img.thumbnail((200, 200))
-                        if img.mode != 'RGB': img = img.convert('RGB')
-                        thumb_io = io.BytesIO()
-                        img.save(thumb_io, 'JPEG', quality=75)
-                        thumb_bytes = thumb_io.getvalue()
-
-                        enc_thumb_id = f"enc_t_{secrets.token_hex(8)}.enc"
-                        enc_thumb_fpath = os.path.join(DATA_DIR, enc_thumb_id)
-                        enc_thumb_bytes = vault_encrypt(thumb_bytes, ACTIVE_DEK, context=f"thumb:{enc_thumb_id}") if ACTIVE_DEK else ACTIVE_FERNET.encrypt(thumb_bytes)
-                        with open(enc_thumb_fpath, 'wb') as tf:
-                            tf.write(enc_thumb_bytes)
-
-                        if item:
-                            item['enc_thumb_id'] = enc_thumb_id
-                            save_index()
-
-                        self.send_bytes(thumb_bytes, 'image/jpeg')
-                        return
-                except Exception as e:
-                    print(f"Decryption / Thumbnail error for {enc_id}: {e}")
-
-        if parsed.path.startswith('/media/'):
-            enc_id = urllib.parse.unquote(parsed.path[7:])
-            if '?' in enc_id: enc_id = enc_id.split('?')[0]
-            try:
-                enc_file_path = safe_vault_path(enc_id)
-            except ValueError:
-                self.send_json({'error': 'Invalid path'}, status=404)
-                return
-
-            if os.path.exists(enc_file_path) and (ACTIVE_DEK or ACTIVE_FERNET):
-                try:
-                    with open(enc_file_path, 'rb') as ef: ciphertext = ef.read()
-                    plaintext = vault_decrypt(ciphertext, ACTIVE_DEK, fernet_fallback=ACTIVE_FERNET, context=f"media:{enc_id}") if ACTIVE_DEK else ACTIVE_FERNET.decrypt(ciphertext)
-
-                    item = next((x for x in DECRYPTED_INDEX if x['enc_id'] == enc_id), None)
-                    is_video = item['is_video'] if item else False
-
-                    if is_video:
-                        total_len = len(plaintext)
-                        range_header = self.headers.get('Range')
-
-                        if range_header and '=' in range_header:
-                            range_spec = range_header.split('=')[1]
-                            parts = range_spec.split('-')
-                            start = int(parts[0]) if parts[0] else 0
-                            end = int(parts[1]) if parts[1] and parts[1].isdigit() else total_len - 1
-                            if end >= total_len: end = total_len - 1
-
-                            chunk_len = end - start + 1
-                            chunk = plaintext[start : end + 1]
-
-                            try:
-                                self.send_response(206)
-                                self.inject_security_headers()
-                                self.send_header('Content-Type', 'video/mp4')
-                                self.send_header('Content-Range', f'bytes {start}-{end}/{total_len}')
-                                self.send_header('Content-Length', str(chunk_len))
-                                self.send_header('Accept-Ranges', 'bytes')
-                                self.send_header('Cache-Control', 'private, no-store')
-                                self.end_headers()
-                                self.wfile.write(chunk)
-                                return
-                            except Exception:
-                                pass
-                        else:
-                            self.send_bytes(plaintext, 'video/mp4')
-                            return
-                    else:
-                        with Image.open(io.BytesIO(plaintext)) as img:
-                            if img.mode != 'RGB': img = img.convert('RGB')
-                            media_io = io.BytesIO()
-                            img.save(media_io, 'JPEG', quality=85)
-                            self.send_bytes(media_io.getvalue(), 'image/jpeg')
-                            return
-                except Exception as e:
-                    print(f"Decryption / Media error for {enc_id}: {e}")
-
-        if parsed.path.startswith('/download/'):
-            if not ALLOW_DOWNLOADS:
-                self.send_json({'success': False, 'error': 'Media downloading is disabled for this vault session.'}, status=403)
-                return
-            enc_id = urllib.parse.unquote(parsed.path[10:])
-            if '?' in enc_id: enc_id = enc_id.split('?')[0]
-            try:
-                enc_file_path = safe_vault_path(enc_id)
-            except ValueError:
-                self.send_json({'error': 'Invalid path'}, status=404)
-                return
-
-            if os.path.exists(enc_file_path) and (ACTIVE_DEK or ACTIVE_FERNET):
-                try:
-                    with open(enc_file_path, 'rb') as ef: ciphertext = ef.read()
-                    plaintext = vault_decrypt(ciphertext, ACTIVE_DEK, fernet_fallback=ACTIVE_FERNET, context=f"media:{enc_id}") if ACTIVE_DEK else ACTIVE_FERNET.decrypt(ciphertext)
-
-                    item = next((x for x in DECRYPTED_INDEX if x['enc_id'] == enc_id), None)
-                    filename = item['name'] if item else 'download'
-                    mime_type, _ = mimetypes.guess_type(filename)
-                    if not mime_type:
-                        mime_type = 'application/octet-stream'
-
-                    safe_filename = urllib.parse.quote(filename)
-                    fallback_filename = ''.join(
-                        ch if 32 <= ord(ch) < 127 and ch not in {'"', '\\'} else '_'
-                        for ch in os.path.basename(filename)
-                    ) or 'download'
-
-                    self.send_response(200)
-                    self.inject_security_headers()
-                    self.send_header('Content-Type', mime_type)
-                    self.send_header('Content-Length', str(len(plaintext)))
-                    self.send_header('Content-Disposition', f'attachment; filename="{fallback_filename}"; filename*=UTF-8\'\'{safe_filename}')
-                    self.send_header('Cache-Control', 'private, no-store')
-                    self.end_headers()
-                    self.wfile.write(plaintext)
-                    return
-                except Exception as e:
-                    print(f"Decryption / Download error for {enc_id}: {e}")
-
-        self.send_response(404)
-        self.end_headers()
-
-HTML_LOGIN = """<!DOCTYPE html>
-<html>
-<head>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
-    <title>CryptHaven Sign In</title>
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-    <meta http-equiv="Pragma" content="no-cache">
-    <meta http-equiv="Expires" content="0">
-    <style>
-        * { box-sizing: border-box; }
-        body { 
-            background: radial-gradient(circle at 50% 30%, #1e293b 0%, #090d16 100%);
-            color: #f8fafc;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-            display: flex; height: 100vh; align-items: center; justify-content: center; margin: 0; 
-        }
-        .card { 
-            background: rgba(30, 41, 59, 0.85);
-            backdrop-filter: blur(20px);
-            -webkit-backdrop-filter: blur(20px);
-            padding: 2.5rem 2rem;
-            border-radius: 1.5rem;
-            box-shadow: 0 25px 50px -12px rgba(0,0,0,0.7), 0 0 0 1px rgba(56, 189, 248, 0.15);
-            width: 88%; max-width: 360px; text-align: center;
-        }
-        .lock-icon {
-            font-size: 2.2rem; margin-bottom: 0.5rem; display: inline-block;
-            filter: drop-shadow(0 0 10px rgba(56, 189, 248, 0.4));
-        }
-        h2 { margin: 0 0 0.4rem 0; font-size: 1.35rem; color: #f8fafc; font-weight: 700; }
-        p.sub { margin: 0 0 1.2rem 0; font-size: 0.85rem; color: #94a3b8; line-height: 1.4; }
-        .badge {
-            display: inline-block; background: rgba(56, 189, 248, 0.1); color: #38bdf8;
-            padding: 0.25rem 0.75rem; border-radius: 1rem; font-size: 0.78rem; font-weight: 600;
-            margin-bottom: 0.8rem; border: 1px solid rgba(56, 189, 248, 0.2);
-        }
-        input { 
-            width: 100%; padding: 0.9rem; margin-bottom: 0.9rem;
-            border-radius: 0.85rem; border: 1px solid rgba(51, 65, 85, 0.8);
-            background: rgba(15, 23, 42, 0.9); color: #fff; font-size: 1.05rem;
-            text-align: center; outline: none; transition: all 0.2s ease;
-        }
-        input:focus { border-color: #38bdf8; box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.15); }
-        button { 
-            width: 100%; padding: 0.9rem; border-radius: 0.85rem; border: none;
-            background: linear-gradient(135deg, #0284c7 0%, #0369a1 100%);
-            color: #fff; font-weight: 700; font-size: 1.05rem; cursor: pointer;
-            box-shadow: 0 4px 14px rgba(2, 132, 199, 0.4);
-            transition: all 0.2s ease; margin-top: 0.3rem;
-        }
-        button:active { transform: scale(0.98); }
-        .err { color: #f87171; margin-top: 0.9rem; font-size: 0.85rem; font-weight: 500; }
-    </style>
-</head>
-<body>
-    <div class="card">
-        <div class="lock-icon" id="lockIcon">🔑</div>
-        <h2 id="cardTitle">Sign In</h2>
-        <p class="sub" id="cardSub">Enter passcode to unlock vault</p>
-        
-        <form id="loginForm" method="POST" action="/login" onsubmit="return handleFormSubmit(event)">
-            <input type="password" id="pwd" name="password" placeholder="Passcode" autofocus>
-            <input type="password" id="pwd_confirm" placeholder="Confirm Passcode" style="display: none;">
-            <button type="submit" id="submitBtn">Unlock Vault</button>
-        </form>
-        <div id="err" class="err"></div>
-    </div>
-    <script>
-        let isInitialized = true;
-
-        async function checkStatus() {
-            try {
-                const res = await fetch('/api/vault_status');
-                const data = await res.json();
-                isInitialized = data.initialized;
-
-                if (!isInitialized) {
-                    document.getElementById('lockIcon').innerText = '🛡️';
-                    document.getElementById('cardTitle').innerText = 'Initialize New Vault';
-                    document.getElementById('cardSub').innerText = 'Set a master passcode for your new media vault. Make sure to remember this passcode!';
-                    document.getElementById('pwd_confirm').style.display = 'block';
-                    document.getElementById('submitBtn').innerText = 'Initialize Vault & Sign In';
-                } else {
-                    document.getElementById('lockIcon').innerText = '🔑';
-                    document.getElementById('cardTitle').innerText = 'Unlock Vault';
-                    document.getElementById('cardSub').innerText = 'Enter passcode to decrypt media';
-                    document.getElementById('pwd_confirm').style.display = 'none';
-                    document.getElementById('submitBtn').innerText = 'Unlock Vault';
-                }
-            } catch(e) {
-                console.error("Status check failed:", e);
-            }
-        }
-
-        async function handleFormSubmit(e) {
-            const pwd = document.getElementById('pwd').value;
-            const errEl = document.getElementById('err');
-            errEl.innerText = '';
-
-            if (!pwd) {
-                if(e) e.preventDefault();
-                errEl.innerText = 'Please enter a passcode.';
-                return false;
-            }
-
-            if (!isInitialized) {
-                const confirmPwd = document.getElementById('pwd_confirm').value;
-                if (pwd.length < 4) {
-                    if(e) e.preventDefault();
-                    errEl.innerText = 'Passcode must be at least 4 characters long.';
-                    return false;
-                }
-                if (pwd !== confirmPwd) {
-                    if(e) e.preventDefault();
-                    errEl.innerText = 'Passcodes do not match! Please re-check.';
-                    return false;
-                }
-            }
-            return true;
-        }
-
-        document.getElementById('pwd').addEventListener('keypress', (e) => { 
-            if (e.key === 'Enter') {
-                if (!isInitialized) {
-                    e.preventDefault();
-                    document.getElementById('pwd_confirm').focus();
-                }
-            }
-        });
-
-        checkStatus();
-    </script>
-</body>
-</html>"""
-
-HTML_GALLERY = """<!DOCTYPE html>
-<html>
-<head>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-    <title>CryptHaven</title>
-    <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
-    <meta http-equiv="Pragma" content="no-cache">
-    <meta http-equiv="Expires" content="0">
-    <style>
-        * { box-sizing: border-box; touch-action: manipulation; }
-        body { 
-            background: #090d16; color: #f8fafc;
-            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
-            margin: 0; padding: 0; -webkit-user-select: none; user-select: none;
-            width: 100vw; overflow-x: hidden;
-        }
-        
-        /* Ultra-Sleek Frosted Glass Header with Strict 100% Fluid Boundary Fit */
-        header { 
-            background: rgba(15, 23, 42, 0.85);
-            backdrop-filter: blur(16px);
-            -webkit-backdrop-filter: blur(16px);
-            padding: 0.6rem 0.75rem; position: sticky; top: 0; z-index: 10;
-            border-bottom: 1px solid rgba(56, 189, 248, 0.15);
-            box-shadow: 0 10px 30px rgba(0,0,0,0.5);
-            width: 100%; box-sizing: border-box; overflow: hidden;
-        }
-        
-        .top-row { 
-            display: flex; justify-content: space-between; align-items: center;
-            margin-bottom: 0.5rem; width: 100%; min-width: 0; gap: 0.4rem;
-        }
-        .title-group { display: flex; align-items: center; gap: 0.4rem; min-width: 0; flex-shrink: 1; overflow: hidden; }
-        
-        header h1 { 
-            margin: 0; font-size: 1.15rem; font-weight: 800;
-            background: linear-gradient(135deg, #38bdf8 0%, #818cf8 100%);
-            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
-            letter-spacing: -0.02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-        }
-        
-        .header-btns { display: flex; gap: 0.35rem; align-items: center; flex-shrink: 0; }
-        
-        .badge { 
-            background: rgba(56, 189, 248, 0.1);
-            border: 1px solid rgba(56, 189, 248, 0.3);
-            padding: 0.2rem 0.5rem; border-radius: 1rem;
-            font-size: 0.7rem; color: #38bdf8; font-weight: 700;
-            box-shadow: 0 0 10px rgba(56, 189, 248, 0.15);
-            white-space: nowrap; flex-shrink: 0;
-        }
-        
-        .btn-hdr-icon { 
-            border: none; padding: 0.45rem 0.6rem; border-radius: 0.6rem; font-size: 0.9rem;
-            cursor: pointer; touch-action: manipulation; display: flex; align-items: center; justify-content: center;
-            transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-            box-shadow: 0 4px 12px rgba(0,0,0,0.3); flex-shrink: 0;
-        }
-        .btn-hdr-icon:hover { transform: translateY(-2px); }
-        .btn-select-toggle { background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%); color: #fff; }
-        .btn-folder-toggle { background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%); color: #fff; }
-        .btn-menu-toggle { background: linear-gradient(135deg, #334155 0%, #1e293b 100%); color: #fff; border: 1px solid rgba(255,255,255,0.1); }
-
-        .toolbar { display: flex; flex-direction: column; gap: 0.4rem; width: 100%; min-width: 0; }
-        .toolbar-row { display: flex; gap: 0.4rem; align-items: center; width: 100%; min-width: 0; overflow: hidden; }
-        
-        input[type="text"], select { 
-            padding: 0.55rem 0.7rem; border-radius: 0.65rem;
-            border: 1px solid rgba(51, 65, 85, 0.8);
-            background: rgba(15, 23, 42, 0.9); color: #38bdf8; font-weight: 700; font-size: 0.82rem;
-            outline: none; transition: all 0.2s ease; box-sizing: border-box;
-        }
-        
-        #folder-select { flex: 1; min-width: 0; width: 100%; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
-        #sort-select { width: 115px; flex-shrink: 0; min-width: 110px; text-overflow: ellipsis; overflow: hidden; }
-
-        input[type="text"] { flex: 1; width: 100%; color: #fff; font-weight: 400; min-width: 0; }
-        input[type="text"]:focus, select:focus { 
-            border-color: #38bdf8; box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.2); 
-        }
-
-        /* Multi-Select Floating Action Glass Bar */
-        .bulk-bar { 
-            display: none; background: rgba(2, 132, 199, 0.9);
-            backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
-            padding: 0.75rem 1.2rem; position: sticky; top: 108px; z-index: 15;
-            align-items: center; justify-content: space-between;
-            border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 1rem;
-            margin: 0.5rem 0.5rem 0 0.5rem; box-shadow: 0 10px 30px rgba(2, 132, 199, 0.4);
-        }
-        .bulk-bar.active { display: flex; }
-        .bulk-btns { display: flex; gap: 0.5rem; }
-        .btn-bulk { 
-            background: rgba(15, 23, 42, 0.5); color: #fff; border: 1px solid rgba(255,255,255,0.3);
-            padding: 0.45rem 0.85rem; border-radius: 0.6rem; font-weight: 700; font-size: 0.8rem; cursor: pointer;
-            transition: all 0.15s ease;
-        }
-        .btn-bulk:active { transform: scale(0.95); }
-
-        /* Modern Grid Layout with Smooth Cards */
-        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(105px, 1fr)); gap: 6px; padding: 6px; width: 100%; box-sizing: border-box; }
-        .thumb { 
-            aspect-ratio: 1; background: #1e293b; overflow: hidden; position: relative;
-            cursor: pointer; border-radius: 10px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
-            border: 1px solid rgba(255, 255, 255, 0.06); transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-        }
-        .thumb:hover { transform: translateY(-3px) scale(1.02); box-shadow: 0 8px 24px rgba(56, 189, 248, 0.25); border-color: rgba(56, 189, 248, 0.4); }
-        .thumb img, .thumb video { width: 100%; height: 100%; object-fit: cover; transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1); }
-        .thumb:hover img { transform: scale(1.06); }
-
-        /* Sleek Badge Overlay Pills */
-        .vid-icon { 
-            position: absolute; top: 6px; right: 6px; background: rgba(15, 23, 42, 0.85);
-            backdrop-filter: blur(8px); color: #38bdf8; padding: 3px 8px; border-radius: 6px;
-            font-size: 0.68rem; font-weight: 800; border: 1px solid rgba(56, 189, 248, 0.3);
-        }
-        .live-icon { 
-            position: absolute; top: 6px; right: 6px; background: rgba(245, 158, 11, 0.9);
-            backdrop-filter: blur(8px); color: #fff; padding: 3px 8px; border-radius: 6px;
-            font-size: 0.68rem; font-weight: 800; box-shadow: 0 2px 8px rgba(245, 158, 11, 0.4);
-        }
-        .star-icon { 
-            position: absolute; top: 6px; left: 6px; background: rgba(15, 23, 42, 0.85);
-            backdrop-filter: blur(8px); color: #fbbf24; padding: 2px 6px; border-radius: 6px; font-size: 0.85rem;
-        }
-        
-        .thumb-checkbox { display: none; position: absolute; bottom: 6px; right: 6px; width: 22px; height: 22px; accent-color: #38bdf8; z-index: 5; }
-        body.select-mode .thumb-checkbox { display: block; }
-
-        /* Sleek Modal Panels */
-        .modal { 
-            display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.75);
-            backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
-            z-index: 200; align-items: center; justify-content: center; padding: 1rem;
-        }
-        .modal.active { display: flex; }
-        .m-card { 
-            background: rgba(30, 41, 59, 0.95); border: 1px solid rgba(56, 189, 248, 0.2);
-            padding: 1.6rem; border-radius: 1.25rem; width: 100%; max-width: 440px;
-            box-shadow: 0 25px 50px -12px rgba(0,0,0,0.7); max-height: 90vh; overflow-y: auto;
-        }
-        .m-card h3 { margin-top: 0; color: #38bdf8; font-weight: 800; letter-spacing: -0.01em; }
-        .m-card input, .m-card select { 
-            width: 100%; padding: 0.75rem; margin: 0.6rem 0; border-radius: 0.65rem;
-            border: 1px solid rgba(51, 65, 85, 0.8); background: #0f172a; color: #fff; box-sizing: border-box;
-        }
-        .m-card button { 
-            width: 100%; padding: 0.85rem; border-radius: 0.75rem; border: none;
-            font-weight: 700; margin-top: 0.5rem; cursor: pointer; transition: all 0.2s ease;
-        }
-        .m-card button:hover { filter: brightness(1.1); transform: translateY(-1px); }
-
-        .stat-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.6rem; margin: 0.8rem 0; }
-        .stat-box { background: rgba(15, 23, 42, 0.8); padding: 0.9rem; border-radius: 0.75rem; text-align: center; border: 1px solid rgba(51, 65, 85, 0.6); }
-        .stat-box.clickable { cursor: pointer; border-color: rgba(245, 158, 11, 0.6); background: rgba(30, 27, 75, 0.6); }
-        .stat-num { font-size: 1.3rem; font-weight: 800; color: #38bdf8; }
-        .stat-label { font-size: 0.75rem; color: #94a3b8; font-weight: 600; margin-top: 2px; }
-
-        /* Folder Manager List Item Cards */
-        .f-item { background: rgba(15, 23, 42, 0.8); border: 1px solid rgba(51, 65, 85, 0.6); border-radius: 0.75rem; padding: 0.85rem; margin-bottom: 0.6rem; display: flex; justify-content: space-between; align-items: center; }
-        .f-info { font-size: 0.9rem; color: #f8fafc; font-weight: 700; }
-        .f-subcount { font-size: 0.75rem; color: #94a3b8; font-weight: 500; margin-top: 2px; }
-        .f-actions { display: flex; gap: 0.35rem; }
-        .btn-f-act { border: none; padding: 0.45rem 0.65rem; border-radius: 0.5rem; font-size: 0.75rem; font-weight: 700; cursor: pointer; }
-
-        /* Menu Drawer Options */
-        .menu-opt-btn { 
-            background: rgba(15, 23, 42, 0.8); color: #f8fafc; border: 1px solid rgba(51, 65, 85, 0.8);
-            padding: 0.95rem 1.1rem; border-radius: 0.85rem; text-align: left; font-size: 0.95rem; font-weight: 700;
-            display: flex; align-items: center; justify-content: space-between; cursor: pointer; margin-bottom: 0.6rem;
-            transition: all 0.2s ease;
-        }
-        .menu-opt-btn:hover { background: rgba(30, 41, 59, 0.9); border-color: #38bdf8; transform: translateX(3px); }
-
-        /* Ultra-Smooth Zero-Flash Progressive Full-Screen Dual-Layer Lightbox Viewer */
-        .viewer { display: none; position: fixed; inset: 0; background: #000; z-index: 100; flex-direction: column; }
-        .viewer.active { display: flex; }
-        .v-header { padding: 0.8rem 1rem; display: flex; justify-content: space-between; align-items: center; background: rgba(15,23,42,0.95); backdrop-filter: blur(12px); z-index: 110; }
-        .v-title { font-size: 0.85rem; color: #cbd5e1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 55%; }
-        .v-hdr-btns { display: flex; gap: 0.4rem; align-items: center; }
-        .v-star-btn { background: rgba(51, 65, 85, 0.8); color: #fbbf24; border: none; padding: 0.4rem 0.7rem; border-radius: 0.6rem; font-size: 1rem; cursor: pointer; }
-        .v-dl-btn { background: rgba(51, 65, 85, 0.8); color: #10b981; border: none; padding: 0.4rem 0.7rem; border-radius: 0.6rem; font-size: 1rem; cursor: pointer; transition: all 0.2s ease; }
-        .v-dl-btn:hover { background: rgba(16, 185, 129, 0.3); transform: scale(1.05); }
-        .v-opt-btn { background: rgba(51, 65, 85, 0.8); color: #38bdf8; border: none; padding: 0.4rem 0.8rem; border-radius: 0.6rem; font-weight: 700; font-size: 0.85rem; cursor: pointer; }
-        .v-close { background: none; border: none; color: #fff; font-size: 1.5rem; padding: 0 0.5rem; cursor: pointer; touch-action: manipulation; }
-        
-        .v-body { flex: 1; display: flex; align-items: center; justify-content: center; position: relative; overflow: hidden; touch-action: none; background: #000; }
-        .v-media-container { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
-        
-        /* Thumbnail Placeholder Scaled to 100% Screen Footprint with Soft Blur (Zero Flicker) */
-        .v-thumb-placeholder { 
-            position: absolute; width: 100%; height: 100%; object-fit: contain;
-            filter: blur(8px); transform: scale(1.05); transition: opacity 0.22s ease; z-index: 1; 
-        }
-        
-        .v-full-media { 
-            position: relative; width: 100%; height: 100%; object-fit: contain;
-            opacity: 0; transition: opacity 0.22s cubic-bezier(0.4, 0, 0.2, 1); z-index: 2;
-            transform-origin: center center; will-change: transform; 
-        }
-        
-        /* Small discreet floating side navigation arrows with auto-fade */
-        .v-nav-arrow {
-            position: absolute; top: 50%; transform: translateY(-50%);
-            width: 42px; height: 42px; border-radius: 50%;
-            background: rgba(15, 23, 42, 0.7); color: #f8fafc;
-            backdrop-filter: blur(8px); border: 1px solid rgba(255, 255, 255, 0.15);
-            display: flex; align-items: center; justify-content: center;
-            font-size: 1.4rem; font-weight: bold; cursor: pointer; z-index: 110;
-            transition: opacity 0.35s ease, transform 0.2s ease, background 0.2s ease;
-            opacity: 1; user-select: none; -webkit-user-select: none;
-            touch-action: manipulation; box-shadow: 0 4px 12px rgba(0,0,0,0.4);
-        }
-        .v-prev-arrow { left: 0.8rem; }
-        .v-next-arrow { right: 0.8rem; }
-        .v-nav-arrow:hover { background: rgba(30, 41, 59, 0.95); transform: translateY(-50%) scale(1.1); border-color: #38bdf8; }
-        .v-nav-arrow.faded { opacity: 0; pointer-events: none; }
-
-        /* DRM Anti-Save & Anti-Screenshot Protection for Grid & Viewer */
-        .no-save img, 
-        .no-save video, 
-        .no-save .v-full-media, 
-        .no-save .v-thumb-placeholder,
-        .no-save .thumb img,
-        .no-save #grid img {
-            -webkit-touch-callout: none !important;
-            -webkit-user-select: none !important;
-            -khtml-user-select: none !important;
-            -moz-user-select: none !important;
-            -ms-user-select: none !important;
-            user-select: none !important;
-            -webkit-user-drag: none !important;
-            user-drag: none !important;
-        }
-        .no-save .thumb, .no-save #grid {
-            -webkit-touch-callout: none !important;
-            -webkit-user-select: none !important;
-            user-select: none !important;
-        }
-        @media print {
-            body { display: none !important; }
-        }
-
-        /* DRM Hidden Screen Overlay with Eyeball Icon */
-        .drm-hidden-overlay {
-            display: none;
-            position: fixed;
-            inset: 0;
-            background: rgba(15, 23, 42, 0.96);
-            backdrop-filter: blur(24px);
-            -webkit-backdrop-filter: blur(24px);
-            z-index: 99999;
-            flex-direction: column;
-            align-items: center;
-            justify-content: center;
-            color: #94a3b8;
-            user-select: none;
-            -webkit-user-select: none;
-            cursor: pointer;
-        }
-        .drm-hidden-overlay.active {
-            display: flex;
-        }
-        .drm-eye-icon {
-            font-size: 4rem;
-            margin-bottom: 0.6rem;
-            opacity: 0.85;
-            filter: drop-shadow(0 4px 12px rgba(0,0,0,0.5));
-            animation: drmPulse 2s infinite ease-in-out;
-        }
-        .drm-hidden-text {
-            font-size: 1.25rem;
-            font-weight: 800;
-            letter-spacing: 0.08em;
-            text-transform: uppercase;
-            color: #64748b;
-        }
-        .drm-tap-notice {
-            font-size: 0.75rem;
-            color: #475569;
-            margin-top: 0.8rem;
-            font-weight: 600;
-        }
-        @keyframes drmPulse {
-            0%, 100% { transform: scale(1); opacity: 0.85; }
-            50% { transform: scale(1.05); opacity: 1; }
-        }
-    </style>
-</head>
-<body>
-    <div id="drm-hidden-overlay" class="drm-hidden-overlay" onclick="hideDrmHiddenScreen()">
-        <div class="drm-eye-icon">👁️</div>
-        <div class="drm-hidden-text">Protection Active</div>
-        <div class="drm-tap-notice">Tap anywhere to resume viewing</div>
-    </div>
-    <div id="legacy-banner" style="display:none; background:#d97706; color:#ffffff; text-align:center; padding:0.6rem 1rem; font-weight:600; font-size:0.9rem; cursor:pointer;" onclick="openAdminModal(); migrateVaultPrompt();">⚠️ Older Vault Format — Click here to migrate transactionally to context-bound v3 encryption</div>
-    <header>
-        <div class="top-row">
-            <div class="title-group">
-                <h1>CryptHaven</h1>
-                <div class="badge" id="count-badge">...</div>
-            </div>
-            <div class="header-btns">
-                <button class="btn-hdr-icon btn-select-toggle" id="select-mode-btn" onclick="toggleSelectMode()">☑️</button>
-                <button class="btn-hdr-icon btn-folder-toggle" onclick="openFolderManagerModal()">📁</button>
-                <button class="btn-hdr-icon btn-menu-toggle" onclick="openMenuModal()">⚙️</button>
-            </div>
-        </div>
-        <div class="toolbar">
-            <div class="toolbar-row">
-                <input type="text" id="search-input" placeholder="🔍 Search media by name..." oninput="handleSearch()">
-            </div>
-            <div class="toolbar-row">
-                <select id="folder-select" onchange="changeSubfolder()"></select>
-                <select id="sort-select" onchange="changeSort()">
-                    <option value="newest">🕒 Newest</option>
-                    <option value="oldest">🕒 Oldest</option>
-                    <option value="size_desc">💾 Size ⬇</option>
-                    <option value="size_asc">💾 Size ⬆</option>
-                    <option value="name">🔤 Name A-Z</option>
-                </select>
-            </div>
-        </div>
-    </header>
-
-    <div class="bulk-bar" id="bulk-bar">
-        <span style="font-weight:bold; font-size:0.9rem;" id="bulk-count">0 Selected</span>
-        <div class="bulk-btns">
-            <button class="btn-bulk" onclick="openBulkMoveModal()">📁 Move</button>
-            <button class="btn-bulk" onclick="submitBulkStar(true)">⭐ Star</button>
-            <button class="btn-bulk" onclick="submitBulkDelete()" style="background:#dc2626;">🗑️ Delete</button>
-        </div>
-    </div>
-
-    <div class="grid" id="grid"></div>
-
-    <div class="modal" id="menu-modal">
-        <div class="m-card">
-            <h3>⚙️ Actions & Settings</h3>
-            
-            <button class="menu-opt-btn" onclick="closeModal('menu-modal'); openUploadModal();">
-                <span>📤 Upload Media</span>
-                <span>➔</span>
-            </button>
-
-            <button class="menu-opt-btn" style="border-color:#38bdf8;" onclick="triggerCloudBackup()">
-                <span>☁️ Cloud Backup to Google Drive</span>
-                <span>➔</span>
-            </button>
-            
-            <button class="menu-opt-btn" onclick="closeModal('menu-modal'); openNewFolderModal();">
-                <span>➕ Create Folder</span>
-                <span>➔</span>
-            </button>
-
-            <button class="menu-opt-btn" onclick="closeModal('menu-modal'); openFolderManagerModal();">
-                <span>📁 Folder Manager</span>
-                <span>➔</span>
-            </button>
-            
-            <button class="menu-opt-btn" onclick="closeModal('menu-modal'); openAdminModal();">
-                <span>📊 Admin & Statistics</span>
-                <span>➔</span>
-            </button>
-
-            <button class="menu-opt-btn" style="border-color:#ef4444; color:#ef4444;" onclick="lockVaultNow()">
-                <span>🔒 Lock Session</span>
-                <span>➔</span>
-            </button>
-
-            <button style="background:#334155; color:#fff; margin-top:0.8rem;" onclick="closeModal('menu-modal')">Close Menu</button>
-        </div>
-    </div>
-
-    <div class="modal" id="bulk-move-modal">
-        <div class="m-card">
-            <h3>📁 Bulk Move Selected Items</h3>
-            <label style="font-size:0.85rem; color:#cbd5e1;">Target Subfolder:</label>
-            <select id="bulk-target-folder"></select>
-            <button style="background:#0284c7; color:#fff;" onclick="submitBulkMove()">Move Items</button>
-            <button style="background:#334155; color:#fff;" onclick="closeModal('bulk-move-modal')">Cancel</button>
-        </div>
-    </div>
-
-    <div class="modal" id="folder-modal">
-        <div class="m-card">
-            <h3 id="folder-modal-title">📁 Create New Folder</h3>
-            <label style="font-size:0.85rem; color:#cbd5e1;">Parent Location:</label>
-            <select id="create-parent-folder-select"></select>
-            <input type="text" id="new-folder-input" placeholder="Folder Name (e.g. Vacation_2026)">
-            <button style="background:#0284c7; color:#fff;" onclick="submitNewFolder()">Create Folder</button>
-            <button style="background:#334155; color:#fff;" onclick="closeModal('folder-modal')">Cancel</button>
-        </div>
-    </div>
-
-    <div class="modal" id="folder-mgr-modal">
-        <div class="m-card">
-            <h3>📁 Full Folder Manager</h3>
-            <p style="color:#94a3b8; font-size:0.85rem;">Manage, rename, nested subfolders, and folder deletion options.</p>
-
-            <button style="background:#10b981; color:#fff; font-size:0.85rem; padding:0.6rem; margin-bottom:0.8rem;" onclick="openNewFolderModal()">➕ Create Top-Level or Nested Subfolder</button>
-
-            <div id="folder-mgr-list" style="max-height:55vh; overflow-y:auto;"></div>
-
-            <button style="background:#334155; color:#fff; margin-top:0.8rem;" onclick="closeModal('folder-mgr-modal')">Close Folder Manager</button>
-        </div>
-    </div>
-
-    <div class="modal" id="upload-modal">
-        <div class="m-card">
-            <h3>📤 Upload Encrypted Media</h3>
-            <p style="color:#94a3b8; font-size:0.85rem;">File will be encrypted on-the-fly upon upload.</p>
-            <label style="font-size:0.85rem; color:#cbd5e1;">Target Folder:</label>
-            <select id="upload-target-folder"></select>
-            <input type="file" id="upload-file-input" multiple accept="image/*,video/*">
-            <button style="background:#10b981; color:#fff;" onclick="submitUpload()">Encrypt & Upload</button>
-            <button style="background:#334155; color:#fff;" onclick="closeModal('upload-modal')">Cancel</button>
-            <div id="upload-status" style="margin-top:0.5rem; font-size:0.85rem; text-align:center;"></div>
-        </div>
-    </div>
-
-    <div class="modal" id="item-options-modal">
-        <div class="m-card">
-            <h3>⚙️ Item Options</h3>
-            <p id="opt-item-name" style="font-size:0.85rem; color:#94a3b8; word-break:break-all;"></p>
-            
-            <button id="opt-download-btn" style="background:#10b981; color:#fff; font-weight:bold; margin-bottom:1rem; display:none;" onclick="closeModal('item-options-modal'); downloadCurrentItem();">⬇️ Download Raw File</button>
-
-            <label style="font-size:0.85rem; color:#cbd5e1;">Move to Subfolder:</label>
-            <select id="opt-move-folder-select"></select>
-            <button style="background:#0284c7; color:#fff;" onclick="submitMoveItem()">📁 Move Item</button>
-
-            <hr style="border:0; border-top:1px solid #334155; margin:1rem 0;">
-
-            <button style="background:#dc2626; color:#fff;" onclick="submitDeleteItem()">🗑️ Delete Item permanently</button>
-            <button style="background:#334155; color:#fff; margin-top:0.5rem;" onclick="closeModal('item-options-modal')">Cancel</button>
-        </div>
-    </div>
-
-    <div class="modal" id="dup-modal">
-        <div class="m-card">
-            <h3>🔍 Vault Duplicate Cleaner</h3>
-            <p style="color:#94a3b8; font-size:0.85rem;" id="dup-summary-text">Scanning all duplicate groups...</p>
-
-            <button style="background:#10b981; color:#fff; font-size:0.9rem; font-weight:bold; padding:0.8rem; margin-bottom:0.8rem;" onclick="autoCleanAllVaultDuplicates()">⚡ 1-Click Auto-Clean ALL Duplicates</button>
-            
-            <div style="display:flex; gap:0.4rem; margin-bottom:0.8rem;">
-                <button style="background:#f59e0b; color:#fff; font-size:0.8rem; padding:0.5rem;" onclick="autoSelectDuplicateCopies()">Select Displayed Extra Copies</button>
-                <button style="background:#ef4444; color:#fff; font-size:0.8rem; padding:0.5rem;" onclick="submitDeleteSelectedDuplicates()">Delete Selected</button>
-            </div>
-
-            <div id="dup-groups-list" style="max-height:50vh; overflow-y:auto;"></div>
-
-            <button style="background:#334155; color:#fff; margin-top:0.8rem;" onclick="closeModal('dup-modal')">Close Duplicate Cleaner</button>
-        </div>
-    </div>
-
-    <div class="modal" id="integrity-modal">
-        <div class="m-card" style="max-width:760px;">
-            <h3>Vault Integrity &amp; Repair</h3>
-            <p id="integrity-summary" style="color:#94a3b8; font-size:0.88rem;">Scanning encrypted vault structure...</p>
-            <div id="integrity-details" style="max-height:48vh; overflow-y:auto;"></div>
-            <button style="background:#475569; color:#fff; margin-top:0.8rem;" onclick="loadIntegrityReport()">Scan Again</button>
-            <button id="integrity-clear-thumbs" style="background:#0f766e; color:#fff; margin-top:0.5rem; display:none;" onclick="repairMissingThumbnails()">Clear Selected Missing Thumbnail References</button>
-            <button id="integrity-remove-media" style="background:#b91c1c; color:#fff; margin-top:0.5rem; display:none;" onclick="repairMissingMedia()">Remove Selected Missing Media Records</button>
-            <button id="integrity-quarantine" style="background:#b45309; color:#fff; margin-top:0.5rem; display:none;" onclick="quarantineUnindexedCiphertext()">Quarantine Selected Unindexed Ciphertext</button>
-            <p style="color:#64748b; font-size:0.78rem; margin-top:0.8rem;">Every repair creates an encrypted index backup and manifest under vault_recovery. Orphaned ciphertext is moved there, never deleted.</p>
-            <button style="background:#334155; color:#fff; margin-top:0.5rem;" onclick="closeModal('integrity-modal')">Close</button>
-        </div>
-    </div>
-
-    <div class="modal" id="admin-modal">
-        <div class="m-card">
-            <h3>📊 Vault Statistics & Admin</h3>
-            <div class="stat-grid">
-                <div class="stat-box"><div class="stat-num" id="st-total-files">...</div><div class="stat-label">Total Media Files</div></div>
-                <div class="stat-box"><div class="stat-num" id="st-vault-size">...</div><div class="stat-label">Vault Data Size</div></div>
-                <div class="stat-box"><div class="stat-num" id="st-photos-count">...</div><div class="stat-label">Photos</div></div>
-                <div class="stat-box"><div class="stat-num" id="st-videos-count">...</div><div class="stat-label">Videos</div></div>
-                <div class="stat-box"><div class="stat-num" id="st-starred-count">...</div><div class="stat-label">Starred ⭐</div></div>
-                <div class="stat-box clickable" onclick="openDuplicateModal()"><div class="stat-num" id="st-duplicates-count" style="color:#f59e0b;">...</div><div class="stat-label" style="color:#fbbf24; font-weight:bold;">🔍 Clean Duplicates</div></div>
-                <div class="stat-box"><div class="stat-num" id="st-disk-free">...</div><div class="stat-label">Free Storage</div></div>
-            </div>
-
-            <hr style="border:0; border-top:1px solid #334155; margin:1rem 0;">
-
-            <button style="background:#0284c7; color:#fff;" onclick="triggerCloudBackup()">☁️ Backup Encrypted Vault to Google Drive</button>
-            <button style="background:#8b5cf6; color:#fff; margin-top:0.6rem;" onclick="openFolderManagerModal()">📁 Open Full Folder Manager</button>
-            <button style="background:#0f766e; color:#fff; margin-top:0.6rem;" onclick="openIntegrityModal()">Vault Integrity &amp; Repair</button>
-            <button id="admin-migrate-btn" style="background:#f59e0b; color:#fff; margin-top:0.6rem; display:none;" onclick="migrateVaultPrompt()">⚡ Migrate Vault to Context-Bound v3</button>
-            <button style="background:#6366f1; color:#fff; margin-top:0.6rem;" onclick="changePasswordPrompt()">🔑 Change Password</button>
-            <button style="background:#0284c7; color:#fff; margin-top:0.6rem;" onclick="exportVaultPrompt()">🔓 Decrypt All Files to PC</button>
-            <button id="admin-shutdown-btn" style="background:#dc2626; color:#fff; margin-top:0.6rem; display:none;" onclick="shutdownPC()">🔴 Shut Down PC</button>
-            <button style="background:#334155; color:#fff; margin-top:1rem;" onclick="closeModal('admin-modal')">Close Dashboard</button>
-        </div>
-    </div>
-
-    <div class="viewer" id="viewer" onmousemove="resetNavFadeTimer()" onclick="resetNavFadeTimer()">
-        <div class="v-header">
-            <div class="v-title" id="v-title"></div>
-            <div class="v-hdr-btns">
-                <button class="v-star-btn" id="v-star-btn" onclick="toggleStarItem()">☆</button>
-                <button class="v-dl-btn" id="v-dl-btn" style="display:none;" onclick="downloadCurrentItem(event)" title="Download raw media file">⬇️</button>
-                <button class="v-opt-btn" onclick="openItemOptionsModal()">⚙️</button>
-                <button class="v-close" onclick="closeViewer()">✕</button>
-            </div>
-        </div>
-        <button class="v-nav-arrow v-prev-arrow" id="v-prev-arrow" onclick="event.stopPropagation(); prevItem(event);" title="Previous">‹</button>
-        <button class="v-nav-arrow v-next-arrow" id="v-next-arrow" onclick="event.stopPropagation(); nextItem(event);" title="Next">›</button>
-        <div class="v-body" id="v-body"></div>
-    </div>
-
-    <script>
-        let files = [];
-        let folders = [];
-        let duplicateData = null;
-        let integrityData = null;
-        let currentSubfolder = '__ALL__';
-        let currentIndex = 0;
-        let selectedEncIds = new Set();
-        let selectedDupIds = new Set();
-        let selectedIntegrityThumbIds = new Set();
-        let selectedIntegrityMediaIds = new Set();
-        let selectedIntegrityOrphanIds = new Set();
-        let isSelectMode = false;
-        
-        const preloadedCache = {};
-
-        async function authFetch(url, options = {}) {
-            options.headers = options.headers || {};
-            const csrfToken = document.cookie.split('; ').find(c => c.startsWith('csrf_token='));
-            if (csrfToken) {
-                options.headers['X-CSRF-Token'] = csrfToken.split('=')[1];
-            }
-            options.credentials = 'same-origin';
-
-            try {
-                const res = await fetch(url, options);
-                if (res && res.status === 401) {
-                    window.location.href = '/login';
-                    return null;
-                }
-                return res;
-            } catch(e) {
-                console.error("Fetch Network Error:", e);
-                return null;
-            }
-        }
-
-        function safeSetText(id, txt) {
-            const el = document.getElementById(id);
-            if(el) el.innerText = txt;
-        }
-
-        let allowDownloads = false;
-
-        async function checkVaultConfig() {
-            try {
-                const res = await authFetch('/api/vault_status');
-                if (res) {
-                    const data = await res.json();
-                    allowDownloads = !!data.allow_downloads;
-                    applyDrmProtections();
-                }
-            } catch(e) {}
-        }
-
-        function applyDrmProtections() {
-            const dlBtn = document.getElementById('v-dl-btn');
-            if (dlBtn) dlBtn.style.display = allowDownloads ? 'flex' : 'none';
-
-            const optDlBtn = document.getElementById('opt-download-btn');
-            if (optDlBtn) optDlBtn.style.display = allowDownloads ? 'block' : 'none';
-
-            if (!allowDownloads) {
-                document.body.classList.add('no-save');
-            } else {
-                document.body.classList.remove('no-save');
-            }
-        }
-
-        function showDrmHiddenScreen() {
-            if (allowDownloads) return;
-            const overlay = document.getElementById('drm-hidden-overlay');
-            if (overlay) overlay.classList.add('active');
-        }
-
-        function hideDrmHiddenScreen() {
-            const overlay = document.getElementById('drm-hidden-overlay');
-            if (overlay) overlay.classList.remove('active');
-        }
-
-        document.addEventListener('keydown', (e) => {
-            if (!allowDownloads) {
-                if (e.key === 'PrintScreen' || e.code === 'PrintScreen') {
-                    e.preventDefault();
-                    showDrmHiddenScreen();
-                    setTimeout(() => { hideDrmHiddenScreen(); }, 1500);
-                    return false;
-                }
-            }
-        });
-
-        // Anti-Save & Anti-Screenshot Event Interceptors for Grid & Lightbox
-        document.addEventListener('contextmenu', (e) => {
-            if (!allowDownloads) {
-                e.preventDefault();
-                return false;
-            }
-        }, { capture: true });
-
-        document.addEventListener('dragstart', (e) => {
-            if (!allowDownloads) {
-                e.preventDefault();
-                return false;
-            }
-        }, { capture: true });
-
-        async function init() {
-            checkVaultConfig().catch(e => console.error("checkVaultConfig error:", e));
-            checkLegacyStatus().catch(e => console.error("checkLegacyStatus error:", e));
-            loadFiles('__ALL__').catch(e => console.error("loadFiles error:", e));
-            loadFolders().catch(e => console.error("loadFolders error:", e));
-        }
-
-        async function loadFolders() {
-            try {
-                const res = await authFetch('/api/folders');
-                if(!res) return;
-                const data = await res.json();
-                folders = data.folders || [];
-                
-                const sel = document.getElementById('folder-select');
-                const upSel = document.getElementById('upload-target-folder');
-                const optSel = document.getElementById('opt-move-folder-select');
-                const bulkSel = document.getElementById('bulk-target-folder');
-                const parentSel = document.getElementById('create-parent-folder-select');
-                
-                if(sel) sel.innerHTML = '';
-                if(upSel) upSel.innerHTML = '';
-                if(optSel) optSel.innerHTML = '';
-                if(bulkSel) bulkSel.innerHTML = '';
-                if(parentSel) parentSel.innerHTML = '<option value="">📁 Root Directory (Top Level)</option>';
-
-                folders.forEach(f => {
-                    if(sel) {
-                        const opt1 = document.createElement('option');
-                        opt1.value = f.path; opt1.innerText = `${f.name} (${f.count || 0})`;
-                        sel.appendChild(opt1);
-                    }
-
-                    if(f.path !== '__FAVORITES__' && f.path !== '__ALL__') {
-                        if(upSel) { const opt2 = document.createElement('option'); opt2.value = f.path; opt2.innerText = f.name; upSel.appendChild(opt2); }
-                        if(optSel) { const opt3 = document.createElement('option'); opt3.value = f.path; opt3.innerText = f.name; optSel.appendChild(opt3); }
-                        if(bulkSel) { const opt4 = document.createElement('option'); opt4.value = f.path; opt4.innerText = f.name; bulkSel.appendChild(opt4); }
-
-                        if(f.path !== '__UNCATEGORIZED__' && parentSel) {
-                            const opt5 = document.createElement('option'); opt5.value = f.path; opt5.innerText = `📂 Inside ${f.name}`; parentSel.appendChild(opt5);
-                        }
-                    }
-                });
-            } catch(e) {
-                console.error("Error loading folders:", e);
-            }
-        }
-
-        function openMenuModal() {
-            const el = document.getElementById('menu-modal');
-            if(el) el.classList.add('active');
-        }
-
-        async function triggerCloudBackup() {
-            closeModal('menu-modal');
-            closeModal('admin-modal');
-            
-            if(confirm("☁️ BACKUP ENCRYPTED VAULT TO GOOGLE DRIVE?\\nThis will create/update a 100% AES-256 encrypted copy of your vault in your Google Drive.")) {
-                try {
-                    const res = await authFetch('/api/admin/cloud_backup', { method: 'POST' });
-                    if(!res) return;
-                    const data = await res.json();
-                    if(data.success) {
-                        alert(`${data.message}\\n\\nSynced ${data.synced_count} file(s) (${data.copied_mb}).`);
-                    } else {
-                        alert(`❌ Cloud Backup Failed:\\n${data.error}`);
-                    }
-                } catch(e) {
-                    alert(`❌ Network or Backup Error: ${e.message}`);
-                }
-            }
-        }
-
-        async function openFolderManagerModal() {
-            closeModal('menu-modal');
-            await loadFolders();
-            const listDiv = document.getElementById('folder-mgr-list');
-            if(!listDiv) return;
-            listDiv.innerHTML = '';
-
-            const userFolders = folders.filter(f => f.path !== '__ALL__' && f.path !== '__UNCATEGORIZED__' && f.path !== '__FAVORITES__');
-
-            if(userFolders.length === 0) {
-                listDiv.innerHTML = '<p style="color:#94a3b8; text-align:center;">No custom subfolders created yet.</p>';
-            } else {
-                userFolders.forEach(f => {
-                    const fDiv = document.createElement('div');
-                    fDiv.className = 'f-item';
-                    const details = document.createElement('div');
-                    const info = document.createElement('div');
-                    info.className = 'f-info';
-                    info.textContent = '📂 ' + String(f.name || '');
-                    const count = document.createElement('div');
-                    count.className = 'f-subcount';
-                    count.textContent = String(Number(f.count) || 0) + ' item(s)';
-                    details.append(info, count);
-
-                    const actions = document.createElement('div');
-                    actions.className = 'f-actions';
-                    const addButton = document.createElement('button');
-                    addButton.className = 'btn-f-act';
-                    addButton.style.cssText = 'background:#0284c7;color:#fff;';
-                    addButton.textContent = '➕ Sub';
-                    addButton.addEventListener('click', () => promptCreateSubfolder(f.path));
-                    const renameButton = document.createElement('button');
-                    renameButton.className = 'btn-f-act';
-                    renameButton.style.cssText = 'background:#f59e0b;color:#fff;';
-                    renameButton.textContent = '✏️ Rename';
-                    renameButton.addEventListener('click', () => promptRenameFolder(f.path));
-                    const deleteButton = document.createElement('button');
-                    deleteButton.className = 'btn-f-act';
-                    deleteButton.style.cssText = 'background:#ef4444;color:#fff;';
-                    deleteButton.textContent = '🗑️ Delete';
-                    deleteButton.addEventListener('click', () => promptDeleteFolder(f.path, Number(f.count) || 0));
-                    actions.append(addButton, renameButton, deleteButton);
-                    fDiv.append(details, actions);
-                    listDiv.appendChild(fDiv);
-                });
-            }
-
-            const fmModal = document.getElementById('folder-mgr-modal');
-            if(fmModal) fmModal.classList.add('active');
-        }
-
-        function promptCreateSubfolder(parentPath) {
-            closeModal('folder-mgr-modal');
-            const pSel = document.getElementById('create-parent-folder-select');
-            if(pSel) pSel.value = parentPath;
-            openNewFolderModal();
-        }
-
-        async function promptRenameFolder(oldFolder) {
-            const currentBasename = oldFolder.split('/').pop();
-            const newName = prompt(`Rename folder "${oldFolder}" to:`, currentBasename);
-            if(newName && newName.trim() && newName !== currentBasename) {
-                const res = await authFetch('/api/folders/rename', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `old_folder=${encodeURIComponent(oldFolder)}&new_name=${encodeURIComponent(newName.trim())}`
-                });
-                if(!res) return;
-                const data = await res.json();
-                if(data.success) {
-                    alert(`✨ Folder renamed to "${data.new}"!`);
-                    await openFolderManagerModal();
-                    await loadFolders();
-                    loadFiles(currentSubfolder);
-                } else {
-                    alert(`❌ Error: ${data.error}`);
-                }
-            }
-        }
-
-        async function promptDeleteFolder(folderPath, itemCount) {
-            const choice = prompt(
-                '⚠️ DELETE FOLDER "' + folderPath + '" (' + itemCount + ' items inside):\\n\\n' +
-                'Type "1" to KEEP all items and move them to Uncategorized Root.\\n' +
-                'Type "DELETE" to PERMANENTLY DELETE folder AND all ' + itemCount + ' items inside!'
-            );
-
-            if (choice === "1") {
-                const res = await authFetch('/api/folders/delete', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `folder_path=${encodeURIComponent(folderPath)}&mode=keep_files`
-                });
-                if(!res) return;
-                const data = await res.json();
-                if(data.success) {
-                    alert(`✨ Folder deleted! Moved ${data.count} items to Uncategorized Root.`);
-                    await openFolderManagerModal();
-                    await loadFolders();
-                    loadFiles(currentSubfolder);
-                }
-            } else if (choice === "DELETE") {
-                const res = await authFetch('/api/folders/delete', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: `folder_path=${encodeURIComponent(folderPath)}&mode=delete_files`
-                });
-                if(!res) return;
-                const data = await res.json();
-                if(data.success) {
-                    alert(`🗑️ Folder and all ${data.count} items permanently deleted.`);
-                    await openFolderManagerModal();
-                    await loadFolders();
-                    loadFiles(currentSubfolder);
-                }
-            }
-        }
-
-        async function loadFiles(sub) {
-            currentSubfolder = sub;
-            const sortEl = document.getElementById('sort-select');
-            const qEl = document.getElementById('search-input');
-
-            const sort = sortEl ? sortEl.value : 'newest';
-            const q = qEl ? qEl.value : '';
-
-            const url = `/api/files?subfolder=${encodeURIComponent(sub)}&sort=${encodeURIComponent(sort)}&q=${encodeURIComponent(q)}`;
-            const res = await authFetch(url);
-            if(!res) return;
-            const data = await res.json();
-            files = data.files || [];
-            safeSetText('count-badge', files.length + ' Items');
-            renderGrid();
-        }
-
-        function changeSubfolder() {
-            const sel = document.getElementById('folder-select');
-            if(sel) loadFiles(sel.value);
-        }
-
-        function changeSort() { loadFiles(currentSubfolder); }
-        function handleSearch() { loadFiles(currentSubfolder); }
-
-        function toggleSelectMode() {
-            isSelectMode = !isSelectMode;
-            document.body.classList.toggle('select-mode', isSelectMode);
-            const btn = document.getElementById('select-mode-btn');
-            if(btn) btn.style.background = isSelectMode ? '#10b981' : '#f59e0b';
-            if(!isSelectMode) {
-                selectedEncIds.clear();
-                updateBulkBar();
-            }
-        }
-
-        function toggleFileSelection(enc_id, ev) {
-            ev.stopPropagation();
-            if(selectedEncIds.has(enc_id)) selectedEncIds.delete(enc_id);
-            else selectedEncIds.add(enc_id);
-            updateBulkBar();
-        }
-
-        function updateBulkBar() {
-            const bar = document.getElementById('bulk-bar');
-            safeSetText('bulk-count', selectedEncIds.size + ' Selected');
-            if(bar) {
-                if(selectedEncIds.size > 0 && isSelectMode) bar.classList.add('active');
-                else bar.classList.remove('active');
-            }
-        }
-
-        function renderGrid() {
-            const grid = document.getElementById('grid');
-            if(!grid) return;
-            grid.innerHTML = '';
-
-            if(files.length === 0) {
-                grid.innerHTML = '<div style="grid-column: 1 / -1; text-align:center; padding:3rem 1rem; color:#94a3b8;">No items in this view.</div>';
-                return;
-            }
-
-            const batchSize = 60;
-            let currentOffset = 0;
-
-            function renderBatch() {
-                const fragment = document.createDocumentFragment();
-                const limit = Math.min(currentOffset + batchSize, files.length);
-
-                for (let idx = currentOffset; idx < limit; idx++) {
-                    const f = files[idx];
-                    const div = document.createElement('div');
-                    div.className = 'thumb';
-                    div.id = 'thumb-' + idx;
-                    div.onclick = (ev) => {
-                        if(isSelectMode) {
-                            const cb = div.querySelector('.thumb-checkbox');
-                            if(cb) cb.checked = !cb.checked;
-                            toggleFileSelection(f.enc_id, ev);
-                        } else {
-                            openViewer(idx);
-                        }
-                    };
-
-                    let starHtml = f.starred ? '<div class="star-icon">★</div>' : '';
-                    let cbChecked = selectedEncIds.has(f.enc_id) ? 'checked' : '';
-                    let cbHtml = `<input type="checkbox" class="thumb-checkbox" ${cbChecked} onclick="toggleFileSelection('${f.enc_id}', event)">`;
-                    
-                    const thumbUrl = '/thumb/' + encodeURIComponent(f.enc_id);
-                    if(f.is_live_photo) {
-                        div.innerHTML = `${starHtml}<img src="${thumbUrl}" loading="lazy"><div class="live-icon">📸 LIVE</div>${cbHtml}`;
-                    } else if(f.is_video) {
-                        div.innerHTML = `${starHtml}<img src="${thumbUrl}" loading="lazy"><div class="vid-icon">▶ VIDEO</div>${cbHtml}`;
-                    } else {
-                        div.innerHTML = `${starHtml}<img src="${thumbUrl}" loading="lazy">${cbHtml}`;
-                    }
-                    fragment.appendChild(div);
-                }
-
-                grid.appendChild(fragment);
-                currentOffset = limit;
-
-                if (currentOffset < files.length) {
-                    requestAnimationFrame(renderBatch);
-                }
-            }
-
-            renderBatch();
-        }
-
-        function openUploadModal() { const el = document.getElementById('upload-modal'); if(el) el.classList.add('active'); }
-        function openNewFolderModal() { const el = document.getElementById('folder-modal'); if(el) el.classList.add('active'); }
-        function openBulkMoveModal() { const el = document.getElementById('bulk-move-modal'); if(el) el.classList.add('active'); }
-        
-        async function openAdminModal() { 
-            const el = document.getElementById('admin-modal');
-            if(el) el.classList.add('active');
-            try {
-                const res = await authFetch('/api/admin/stats');
-                if(!res) return;
-                const stats = await res.json();
-                if(stats) {
-                    safeSetText('st-total-files', (stats.total_files || 0).toLocaleString());
-                    safeSetText('st-vault-size', stats.total_vault_mb || '0 MB');
-                    safeSetText('st-photos-count', (stats.photos_count || 0).toLocaleString());
-                    safeSetText('st-videos-count', (stats.videos_count || 0).toLocaleString());
-                    safeSetText('st-starred-count', (stats.starred_count || 0).toLocaleString());
-                    safeSetText('st-duplicates-count', (stats.potential_duplicates || 0).toLocaleString() + " Dups");
-                    safeSetText('st-disk-free', stats.free_disk_gb || '0 GB');
-                    const shutdownBtn = document.getElementById('admin-shutdown-btn');
-                    if (shutdownBtn) {
-                        shutdownBtn.style.display = stats.enable_remote_shutdown ? 'block' : 'none';
-                    }
-                    const migrateBtn = document.getElementById('admin-migrate-btn');
-                    if (migrateBtn) {
-                        migrateBtn.style.display = stats.migration_available ? 'block' : 'none';
-                    }
-                    const legacyBanner = document.getElementById('legacy-banner');
-                    if (legacyBanner) {
-                        legacyBanner.style.display = stats.migration_available ? 'block' : 'none';
-                    }
-                    if (stats.allow_downloads !== undefined) {
-                        allowDownloads = !!stats.allow_downloads;
-                        applyDrmProtections();
-                    }
-                }
-            } catch(e) {
-                console.log("Stats update error:", e);
-            }
-        }
-
-        async function openIntegrityModal() {
-            closeModal('admin-modal');
-            const modal = document.getElementById('integrity-modal');
-            if(modal) modal.classList.add('active');
-            await loadIntegrityReport();
-        }
-
-        async function loadIntegrityReport() {
-            safeSetText('integrity-summary', 'Scanning encrypted vault structure...');
-            const details = document.getElementById('integrity-details');
-            if(details) details.replaceChildren();
-            const res = await authFetch('/api/admin/integrity');
-            if(!res) return;
-            const data = await res.json();
-            if(!res.ok || data.error) {
-                safeSetText('integrity-summary', data.error || 'Integrity scan failed.');
-                return;
-            }
-            renderIntegrityReport(data);
-        }
-
-        function integrityIssueSection(title, entries, selection, idKey, labelBuilder, selectByDefault=false) {
-            if(!entries.length) return null;
-            const section = document.createElement('div');
-            section.style.cssText = 'background:#0f172a;border:1px solid #334155;border-radius:8px;padding:0.7rem;margin-top:0.6rem;';
-            const heading = document.createElement('div');
-            heading.style.cssText = 'font-weight:700;color:#e2e8f0;margin-bottom:0.4rem;';
-            heading.textContent = `${title} (${entries.length})`;
-            section.appendChild(heading);
-            entries.forEach(entry => {
-                const identifier = String(entry[idKey] || '');
-                const row = document.createElement('label');
-                row.style.cssText = 'display:flex;align-items:flex-start;gap:0.5rem;padding:0.35rem 0;color:#cbd5e1;font-size:0.82rem;word-break:break-word;';
-                const checkbox = document.createElement('input');
-                checkbox.type = 'checkbox';
-                checkbox.checked = selectByDefault;
-                if(selectByDefault) selection.add(identifier);
-                checkbox.addEventListener('change', () => {
-                    if(checkbox.checked) selection.add(identifier);
-                    else selection.delete(identifier);
-                });
-                const text = document.createElement('span');
-                text.textContent = labelBuilder(entry);
-                row.append(checkbox, text);
-                section.appendChild(row);
-            });
-            return section;
-        }
-
-        function integrityInfoSection(title, entries, labelBuilder) {
-            if(!entries.length) return null;
-            const section = document.createElement('div');
-            section.style.cssText = 'background:#29140c;border:1px solid #9a3412;border-radius:8px;padding:0.7rem;margin-top:0.6rem;';
-            const heading = document.createElement('div');
-            heading.style.cssText = 'font-weight:700;color:#fdba74;margin-bottom:0.4rem;';
-            heading.textContent = `${title} (${entries.length}) - manual review required`;
-            section.appendChild(heading);
-            entries.forEach(entry => {
-                const row = document.createElement('div');
-                row.style.cssText = 'color:#fed7aa;font-size:0.82rem;padding:0.25rem 0;word-break:break-word;';
-                row.textContent = labelBuilder(entry);
-                section.appendChild(row);
-            });
-            return section;
-        }
-
-        function renderIntegrityReport(data) {
-            integrityData = data;
-            selectedIntegrityThumbIds.clear();
-            selectedIntegrityMediaIds.clear();
-            selectedIntegrityOrphanIds.clear();
-            const counts = data.counts || {};
-            const total = Number(counts.missing_media || 0) + Number(counts.missing_thumbnails || 0) +
-                Number(counts.unindexed_ciphertext || 0) + Number(counts.unexpected_entries || 0) +
-                Number(counts.context_conflicts || 0);
-            safeSetText(
-                'integrity-summary',
-                data.healthy
-                    ? `Healthy: no structural discrepancies found. ${Number(data.placeholder_count || 0)} internal folder placeholder(s) ignored as intended.`
-                    : `${total} structural discrepancy item(s) found. Review each category before migration or repair.`
-            );
-            const details = document.getElementById('integrity-details');
-            if(!details) return;
-            details.replaceChildren();
-            const sections = [
-                integrityIssueSection('Missing media ciphertext', data.missing_media || [], selectedIntegrityMediaIds, 'enc_id', entry => `${entry.name} - ${entry.enc_id}`),
-                integrityIssueSection('Missing thumbnail ciphertext', data.missing_thumbnails || [], selectedIntegrityThumbIds, 'enc_thumb_id', entry => `${entry.name} - ${entry.enc_thumb_id}`, true),
-                integrityIssueSection('Unindexed ciphertext', data.unindexed_ciphertext || [], selectedIntegrityOrphanIds, 'enc_id', entry => `${entry.enc_id} (${Number(entry.size || 0).toLocaleString()} bytes)`),
-                integrityInfoSection('Unexpected data entries', data.unexpected_entries || [], entry => `${entry.name} (${entry.type})`),
-                integrityInfoSection('Ciphertext context conflicts', data.context_conflicts || [], entry => `${entry.enc_id}: ${(entry.contexts || []).join(', ')}`),
-            ];
-            sections.forEach(section => { if(section) details.appendChild(section); });
-            if(data.healthy) {
-                const healthy = document.createElement('div');
-                healthy.style.cssText = 'background:#052e2b;border:1px solid #0f766e;border-radius:8px;padding:0.8rem;color:#99f6e4;';
-                healthy.textContent = 'The index and encrypted data directory are structurally consistent.';
-                details.appendChild(healthy);
-            }
-            document.getElementById('integrity-clear-thumbs').style.display = (data.missing_thumbnails || []).length ? 'block' : 'none';
-            document.getElementById('integrity-remove-media').style.display = (data.missing_media || []).length ? 'block' : 'none';
-            document.getElementById('integrity-quarantine').style.display = (data.unindexed_ciphertext || []).length ? 'block' : 'none';
-        }
-
-        async function submitIntegrityRepair(action, selectedIds) {
-            const res = await authFetch('/api/admin/integrity/repair', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({action: action, enc_ids: Array.from(selectedIds)})
-            });
-            if(!res) return;
-            const data = await res.json();
-            if(!res.ok || !data.success) {
-                alert(data.error || 'Integrity repair failed.');
-                return;
-            }
-            alert(`Repair completed for ${Number(data.affected_count || 0)} item(s).\nRecovery bundle: ${data.recovery_path}`);
-            renderIntegrityReport(data.report);
-            loadFolders();
-            loadFiles(currentSubfolder);
-        }
-
-        async function repairMissingThumbnails() {
-            if(!selectedIntegrityThumbIds.size) {
-                alert('Select at least one missing thumbnail reference.');
-                return;
-            }
-            if(confirm('Clear the selected missing thumbnail references? Thumbnails will regenerate from available media when requested.')) {
-                await submitIntegrityRepair('clear_missing_thumbnails', selectedIntegrityThumbIds);
-            }
-        }
-
-        async function repairMissingMedia() {
-            if(!selectedIntegrityMediaIds.size) {
-                alert('Select the missing media records you have confirmed are unrecoverable.');
-                return;
-            }
-            const confirmation = prompt('This removes selected records from the encrypted index. Type REMOVE to continue:');
-            if(confirmation === 'REMOVE') {
-                await submitIntegrityRepair('remove_missing_media', selectedIntegrityMediaIds);
-            }
-        }
-
-        async function quarantineUnindexedCiphertext() {
-            if(!selectedIntegrityOrphanIds.size) {
-                alert('Select at least one unindexed ciphertext file.');
-                return;
-            }
-            const confirmation = prompt('Selected files will be moved to a reversible recovery bundle, not deleted. Type QUARANTINE to continue:');
-            if(confirmation === 'QUARANTINE') {
-                await submitIntegrityRepair('quarantine_unindexed', selectedIntegrityOrphanIds);
-            }
-        }
-
-        async function openDuplicateModal() {
-            closeModal('admin-modal');
-            const res = await authFetch('/api/admin/duplicates?limit=all');
-            if(!res) return;
-            duplicateData = await res.json();
-
-            safeSetText('dup-summary-text', `Found ${duplicateData.groups_count.toLocaleString()} duplicate groups (${duplicateData.potential_waste_mb} redundant data).`);
-
-            const listDiv = document.getElementById('dup-groups-list');
-            if(!listDiv) return;
-            listDiv.innerHTML = '';
-            selectedDupIds.clear();
-
-            duplicateData.duplicate_groups.forEach((g, gIdx) => {
-                const groupDiv = document.createElement('div');
-                groupDiv.className = 'dup-group';
-                const header = document.createElement('div');
-                header.className = 'dup-hdr';
-                const title = document.createElement('span');
-                title.textContent = `Group #${gIdx + 1} (${String(g.size_formatted || '')})`;
-                const copies = document.createElement('span');
-                copies.style.color = '#94a3b8';
-                copies.textContent = `${Number(g.copies_count) || 0} Copies`;
-                header.append(title, copies);
-
-                const row = document.createElement('div');
-                row.className = 'dup-items-row';
-                g.items.forEach(it => {
-                    const card = document.createElement('div');
-                    card.className = 'dup-item-card';
-                    const checkbox = document.createElement('input');
-                    checkbox.type = 'checkbox';
-                    checkbox.className = 'dup-item-cb';
-                    checkbox.id = 'dup-cb-' + String(it.enc_id);
-                    checkbox.addEventListener('change', () => toggleDupSelection(it.enc_id));
-                    const image = document.createElement('img');
-                    image.src = '/thumb/' + encodeURIComponent(it.enc_id);
-                    const name = document.createElement('div');
-                    name.style.cssText = 'margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
-                    name.textContent = String(it.name || '');
-                    card.append(checkbox, image, name);
-                    row.appendChild(card);
-                });
-
-                groupDiv.append(header, row);
-                listDiv.appendChild(groupDiv);
-            });
-
-            const dupM = document.getElementById('dup-modal');
-            if(dupM) dupM.classList.add('active');
-        }
-
-        function toggleDupSelection(enc_id) {
-            if(selectedDupIds.has(enc_id)) selectedDupIds.delete(enc_id);
-            else selectedDupIds.add(enc_id);
-        }
-
-        function autoSelectDuplicateCopies() {
-            if(!duplicateData) return;
-            selectedDupIds.clear();
-            
-            duplicateData.duplicate_groups.forEach(g => {
-                for(let i = 1; i < g.items.length; i++) {
-                    const enc_id = g.items[i].enc_id;
-                    selectedDupIds.add(enc_id);
-                    const cb = document.getElementById('dup-cb-' + enc_id);
-                    if(cb) cb.checked = true;
-                }
-            });
-            alert(`⚡ Auto-selected ${selectedDupIds.size} redundant duplicate copies for deletion!`);
-        }
-
-        async function autoCleanAllVaultDuplicates() {
-            if(confirm('⚡ AUTO-CLEAN ALL VAULT DUPLICATES?\\nThis will keep 1 original copy of each file and delete all extra cryptographic duplicate copies to reclaim disk space!')) {
-                const confirmText = prompt('Type "CLEAN" to confirm:');
-                if (confirmText === "CLEAN") {
-                    const res = await authFetch('/api/admin/auto_clean_all_duplicates', { method: 'POST' });
-                    if(!res) return;
-                    const data = await res.json();
-                    if(data.success) {
-                        alert(`✨ SUCCESS!\\nDeleted ${data.deleted_count} duplicate files and reclaimed ${data.freed_mb} (${data.freed_gb}) of disk space!`);
-                        closeModal('dup-modal');
-                        loadFiles(currentSubfolder);
-                    }
-                }
-            }
-        }
-
-        async function submitDeleteSelectedDuplicates() {
-            if(selectedDupIds.size === 0) {
-                alert("Please select at least one duplicate file to delete.");
-                return;
-            }
-
-            if(confirm('⚠️ PERMANENTLY DELETE DUPLICATES?\\nRemove selected duplicate file(s) from encrypted vault?')) {
-                const res = await authFetch('/api/files/bulk_delete', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ enc_ids: Array.from(selectedDupIds) })
-                });
-                if(!res) return;
-                const data = await res.json();
-                if(data.success) {
-                    alert(`✨ Successfully deleted ${data.count} duplicate file(s)!`);
-                    closeModal('dup-modal');
-                    loadFiles(currentSubfolder);
-                }
-            }
-        }
-        
-        function openItemOptionsModal() {
-            const f = files[currentIndex];
-            if(!f) return;
-            safeSetText('opt-item-name', f.name);
-            const sel = document.getElementById('opt-move-folder-select');
-            if(sel) sel.value = f.subfolder || '';
-            const el = document.getElementById('item-options-modal');
-            if(el) el.classList.add('active');
-        }
-
-        function closeModal(id) { const el = document.getElementById(id); if(el) el.classList.remove('active'); }
-
-        async function toggleStarItem() {
-            const f = files[currentIndex];
-            if(!f) return;
-            const res = await authFetch('/api/file/star', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                body: 'enc_id=' + encodeURIComponent(f.enc_id)
-            });
-            if(!res) return;
-            const data = await res.json();
-            if(data.success) {
-                f.starred = data.starred;
-                safeSetText('v-star-btn', f.starred ? '★' : '☆');
-                renderGrid();
-            }
-        }
-
-        async function submitBulkMove() {
-            const sel = document.getElementById('bulk-target-folder');
-            const targetFolder = sel ? sel.value : '';
-            const res = await authFetch('/api/files/bulk_move', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ enc_ids: Array.from(selectedEncIds), target_subfolder: targetFolder })
-            });
-            if(!res) return;
-            const data = await res.json();
-            if(data.success) {
-                closeModal('bulk-move-modal');
-                selectedEncIds.clear();
-                toggleSelectMode();
-                loadFiles(currentSubfolder);
-            }
-        }
-
-        async function submitBulkStar(starred) {
-            const res = await authFetch('/api/files/bulk_star', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ enc_ids: Array.from(selectedEncIds), starred: starred })
-            });
-            if(!res) return;
-            const data = await res.json();
-            if(data.success) {
-                selectedEncIds.clear();
-                toggleSelectMode();
-                loadFiles(currentSubfolder);
-            }
-        }
-
-        async function submitBulkDelete() {
-            if(confirm('⚠️ PERMANENT BULK DELETE?\\nDelete selected item(s) forever from encrypted vault?')) {
-                const confirmText = prompt('Type "DELETE" to confirm:');
-                if (confirmText === "DELETE") {
-                    const res = await authFetch('/api/files/bulk_delete', {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/json'},
-                        body: JSON.stringify({ enc_ids: Array.from(selectedEncIds) })
-                    });
-                    if(!res) return;
-                    const data = await res.json();
-                    if(data.success) {
-                        selectedEncIds.clear();
-                        toggleSelectMode();
-                        loadFiles(currentSubfolder);
-                    }
-                }
-            }
-        }
-
-        async function submitNewFolder() {
-            const parentSel = document.getElementById('create-parent-folder-select');
-            const fInput = document.getElementById('new-folder-input');
-            const parentFolder = parentSel ? parentSel.value : '';
-            const folderInput = fInput ? fInput.value.trim() : '';
-            if(!folderInput) return;
-
-            const res = await authFetch('/api/folders/create', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                body: `parent_folder=${encodeURIComponent(parentFolder)}&folder_name=${encodeURIComponent(folderInput)}`
-            });
-            if(!res) return;
-            const data = await res.json();
-            if(data.success) {
-                closeModal('folder-modal');
-                if(fInput) fInput.value = '';
-                await loadFolders();
-                const sel = document.getElementById('folder-select');
-                if(sel) sel.value = data.folder;
-                loadFiles(data.folder);
-            } else {
-                alert(`❌ Folder Creation Failed:\\n${data.error}`);
-            }
-        }
-
-        async function submitMoveItem() {
-            const f = files[currentIndex];
-            if(!f) return;
-            const sel = document.getElementById('opt-move-folder-select');
-            const targetFolder = sel ? sel.value : '';
-
-            const res = await authFetch('/api/file/move', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                body: `enc_id=${encodeURIComponent(f.enc_id)}&target_subfolder=${encodeURIComponent(targetFolder)}`
-            });
-            if(!res) return;
-            const data = await res.json();
-            if(data.success) {
-                closeModal('item-options-modal');
-                closeViewer();
-                await loadFiles(currentSubfolder);
-            }
-        }
-
-        async function submitDeleteItem() {
-            const f = files[currentIndex];
-            if(!f) return;
-
-            if (confirm('⚠️ ARE YOU SURE?\\nThis will permanently delete item from your encrypted vault!')) {
-                const confirmText = prompt('Type "DELETE" to confirm permanent removal:');
-                if (confirmText === "DELETE") {
-                    const res = await authFetch('/api/file/delete', {
-                        method: 'POST',
-                        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                        body: `enc_id=${encodeURIComponent(f.enc_id)}`
-                    });
-                    if(!res) return;
-                    const data = await res.json();
-                    if(data.success) {
-                        closeModal('item-options-modal');
-                        closeViewer();
-                        await loadFiles(currentSubfolder);
-                    }
-                }
-            }
-        }
-
-        async function submitUpload() {
-            const fileInput = document.getElementById('upload-file-input');
-            const targetFolder = document.getElementById('upload-target-folder').value;
-            const statusDiv = document.getElementById('upload-status');
-
-            if (!fileInput || fileInput.files.length === 0) {
-                if(statusDiv) statusDiv.innerText = "Please select a file to upload.";
-                return;
-            }
-
-            if(statusDiv) statusDiv.innerText = "Encrypting and uploading...";
-
-            for (let file of fileInput.files) {
-                const formData = new FormData();
-                formData.append('subfolder', targetFolder);
-                formData.append('file', file);
-
-                const res = await authFetch('/api/upload', {
-                    method: 'POST',
-                    body: formData
-                });
-                if(!res) return;
-                const data = await res.json();
-                if(!data.success) {
-                    if(statusDiv) statusDiv.innerText = "Upload failed: " + (data.error || 'Unknown error');
-                    return;
-                }
-            }
-
-            if(statusDiv) statusDiv.innerText = "✨ Upload Complete!";
-            setTimeout(() => {
-                closeModal('upload-modal');
-                if(statusDiv) statusDiv.innerText = "";
-                if(fileInput) fileInput.value = "";
-                loadFiles(currentSubfolder);
-            }, 1000);
-        }
-
-        async function changePasswordPrompt() {
-            const oldPwd = prompt("Enter current master password:");
-            if(!oldPwd) return;
-            const newPwd = prompt("Enter new master password (minimum 12 characters):");
-            if(newPwd) {
-                const res = await authFetch('/api/admin/change_password', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                    body: 'old_password=' + encodeURIComponent(oldPwd) + '&new_password=' + encodeURIComponent(newPwd)
-                });
-                if(!res) return;
-                const data = await res.json();
-                alert(data.message || data.error);
-            }
-        }
-
-        async function exportVaultPrompt() {
-            if(confirm("Do you want to decrypt ALL vault files into an unencrypted folder on your PC?")) {
-                const res = await authFetch('/api/admin/export_vault', { method: 'POST' });
-                if(!res) return;
-                const data = await res.json();
-                alert(`Decrypted ${data.count} files to:\\n${data.path}`);
-            }
-        }
-
-        async function checkLegacyStatus() {
-            try {
-                const res = await authFetch('/api/admin/stats');
-                if(!res) return;
-                const stats = await res.json();
-                if(stats && stats.migration_available) {
-                    const banner = document.getElementById('legacy-banner');
-                    if(banner) banner.style.display = 'block';
-                    const btn = document.getElementById('admin-migrate-btn');
-                    if(btn) btn.style.display = 'block';
-                }
-            } catch(e) {}
-        }
-
-        async function migrateVaultPrompt() {
-            if (!confirm("Migrate this v1/v2 vault to context-bound v3 encryption?\\n\\nCryptHaven will stage and verify every replacement before committing, and automatically roll back an interrupted migration. Keep an independent backup before any bulk cryptographic migration.")) {
-                return;
-            }
-            const pwd = prompt("Enter master password to authorize migration:");
-            if (!pwd) return;
-
-            alert("⏳ Migration started... Please wait while your files are being re-encrypted.");
-
-            const res = await authFetch('/api/admin/migrate_vault', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-                body: 'password=' + encodeURIComponent(pwd)
-            });
-            if (!res) return;
-            const data = await res.json();
-            if (data.success) {
-                alert("✅ " + (data.message || "Vault migrated successfully!"));
-                location.reload();
-            } else {
-                alert("❌ Migration failed: " + (data.error || "Unknown error"));
-            }
-        }
-
-        async function lockVaultNow() {
-            await authFetch('/logout', { method: 'POST' });
-            window.location.href = '/login';
-        }
-
-        function resetZoom() {
-            scale = 1; pointX = 0; pointY = 0; isMultiTouch = false;
-            updateTransform(true);
-        }
-
-        function updateTransform(animate = false) {
-            const media = document.querySelector('.v-full-media');
-            if (media) { 
-                media.style.transition = animate ? 'transform 0.2s cubic-bezier(0,0,0.2,1)' : 'none';
-                media.style.transform = `translate3d(${pointX}px, ${pointY}px, 0px) scale(${scale})`; 
-            }
-        }
-
-        function preloadMediaUrl(enc_id, isVideo) {
-            if (!enc_id || isVideo || preloadedCache[enc_id]) return;
-            const img = new Image();
-            img.src = '/media/' + encodeURIComponent(enc_id);
-            preloadedCache[enc_id] = img;
-        }
-
-        function preloadAdjacentMedia(idx) {
-            const offsets = [-2, -1, 1, 2];
-            offsets.forEach(offset => {
-                const targetIdx = idx + offset;
-                if (targetIdx >= 0 && targetIdx < files.length) {
-                    const f = files[targetIdx];
-                    if (f && !f.is_video && !f.is_live_photo) {
-                        preloadMediaUrl(f.enc_id, false);
-                    }
-                }
-            });
-        }
-
-        function openViewer(idx) {
-            if (idx < 0 || idx >= files.length) return;
-            currentIndex = idx;
-            const f = files[currentIndex];
-            if(!f) return;
-            
-            safeSetText('v-title', f.name + ' (' + f.size + ')');
-            safeSetText('v-star-btn', f.starred ? '★' : '☆');
-            
-            const body = document.getElementById('v-body');
-            if(!body) return;
-            const thumbUrl = '/thumb/' + encodeURIComponent(f.enc_id);
-            const mediaUrl = '/media/' + encodeURIComponent(f.enc_id);
-            
-            if(f.is_live_photo) {
-                body.innerHTML = `
-                    <div class="v-media-container">
-                        <img class="v-thumb-placeholder" src="${thumbUrl}">
-                        <video class="v-full-media" src="${mediaUrl}" autoplay loop muted playsinline webkit-playsinline oncanplay="this.style.opacity=1; const ph = document.querySelector('.v-thumb-placeholder'); if(ph) ph.style.opacity=0;"></video>
-                    </div>
-                `;
-            } else if(f.is_video) {
-                body.innerHTML = `
-                    <div class="v-media-container">
-                        <img class="v-thumb-placeholder" src="${thumbUrl}">
-                        <video class="v-full-media" src="${mediaUrl}" controls autoplay playsinline webkit-playsinline oncanplay="this.style.opacity=1; const ph = document.querySelector('.v-thumb-placeholder'); if(ph) ph.style.opacity=0;"></video>
-                    </div>
-                `;
-            } else {
-                body.innerHTML = `
-                    <div class="v-media-container">
-                        <img class="v-thumb-placeholder" id="v-thumb-placeholder" src="${thumbUrl}">
-                        <img class="v-full-media" id="v-full-img" src="${mediaUrl}" onload="this.style.opacity=1; const ph = document.getElementById('v-thumb-placeholder'); if(ph) ph.style.opacity=0;">
-                    </div>
-                `;
-            }
-            resetZoom();
-            preloadAdjacentMedia(idx);
-
-            const viewer = document.getElementById('viewer');
-            if(viewer) viewer.classList.add('active');
-            applyDrmProtections();
-            resetNavFadeTimer();
-        }
-
-        let navFadeTimer = null;
-        let lastNavTime = 0;
-
-        function resetNavFadeTimer() {
-            const prevArrow = document.getElementById('v-prev-arrow');
-            const nextArrow = document.getElementById('v-next-arrow');
-
-            if (scale > 1.05) {
-                if (prevArrow) prevArrow.classList.add('faded');
-                if (nextArrow) nextArrow.classList.add('faded');
-                if (navFadeTimer) clearTimeout(navFadeTimer);
-                return;
-            }
-
-            if (prevArrow) prevArrow.classList.remove('faded');
-            if (nextArrow) nextArrow.classList.remove('faded');
-
-            if (navFadeTimer) clearTimeout(navFadeTimer);
-            navFadeTimer = setTimeout(() => {
-                const viewer = document.getElementById('viewer');
-                if (viewer && viewer.classList.contains('active')) {
-                    if (prevArrow) prevArrow.classList.add('faded');
-                    if (nextArrow) nextArrow.classList.add('faded');
-                }
-            }, 1000);
-        }
-
-        function closeViewer() {
-            const viewer = document.getElementById('viewer');
-            if(viewer) viewer.classList.remove('active');
-            const body = document.getElementById('v-body');
-            if(body) body.innerHTML = '';
-            if (navFadeTimer) clearTimeout(navFadeTimer);
-            resetZoom();
-        }
-
-        function nextItem(e) {
-            if(e) e.preventDefault();
-            lastNavTime = Date.now();
-            lastTapTime = 0;
-            resetNavFadeTimer();
-            if(currentIndex < files.length - 1) openViewer(currentIndex + 1);
-        }
-
-        function prevItem(e) {
-            if(e) e.preventDefault();
-            lastNavTime = Date.now();
-            lastTapTime = 0;
-            resetNavFadeTimer();
-            if(currentIndex > 0) openViewer(currentIndex - 1);
-        }
-
-        function downloadCurrentItem(e) {
-            if (e && e.preventDefault) e.preventDefault();
-            if (!allowDownloads) {
-                alert("🔒 Media downloading is disabled for this vault session.");
-                return;
-            }
-            if (currentIndex < 0 || currentIndex >= files.length) return;
-            const f = files[currentIndex];
-            if (!f || !f.enc_id) return;
-
-            const downloadUrl = '/download/' + encodeURIComponent(f.enc_id);
-
-            const a = document.createElement('a');
-            a.href = downloadUrl;
-            a.download = f.name || 'download';
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-        }
-
-        document.addEventListener('keydown', (e) => {
-            const viewer = document.getElementById('viewer');
-            if (viewer && viewer.classList.contains('active')) {
-                resetNavFadeTimer();
-                if (e.key === 'ArrowLeft') prevItem(e);
-                else if (e.key === 'ArrowRight') nextItem(e);
-                else if (e.key === 'Escape') closeViewer();
-                else if (e.key === 'd' || e.key === 'D') downloadCurrentItem(e);
-            }
-        });
-
-        async function shutdownPC() {
-            if (confirm("Are you sure you want to SHUT DOWN your PC right now?")) {
-                const res = await authFetch('/shutdown', { method: 'POST' });
-                const data = await res.json();
-                if (data.success) {
-                    alert("🔴 PC is shutting down!");
-                } else {
-                    alert(data.error || 'Shutdown failed');
-                }
-            }
-        }
-
-        const vBody = document.getElementById('v-body');
-        let touchStartX = 0, touchStartY = 0;
-        let totalTouchMove = 0;
-        let touchStartTime = 0;
-
-        if(vBody) {
-            vBody.addEventListener('touchstart', e => {
-                resetNavFadeTimer();
-                touchStartTime = Date.now();
-                totalTouchMove = 0;
-
-                if (e.touches.length > 1) {
-                    isMultiTouch = true;
-                }
-
-                let touchX = 0;
-                if (e.touches.length === 1) {
-                    touchX = e.touches[0].clientX;
-                    touchStartX = e.touches[0].clientX;
-                    touchStartY = e.touches[0].clientY;
-                    startX = e.touches[0].clientX - pointX;
-                    startY = e.touches[0].clientY - pointY;
-                    if (scale === 1) isMultiTouch = false;
-                }
-
-                const now = Date.now();
-                const screenWidth = window.innerWidth;
-                const isSideTapZone = touchX < screenWidth * 0.3 || touchX > screenWidth * 0.7;
-                const recentNav = (now - lastNavTime) < 400;
-
-                // Double tap zoom triggers ONLY in central area when no recent side navigation occurred
-                if (e.touches.length === 1 && !isSideTapZone && !recentNav && (now - lastTapTime < 300)) {
-                    if (scale > 1) resetZoom();
-                    else {
-                        scale = 2.5; pointX = 0; pointY = 0;
-                        updateTransform(true);
-                    }
-                    lastTapTime = 0;
-                    return;
-                }
-
-                if (isSideTapZone || recentNav) {
-                    lastTapTime = 0;
-                } else {
-                    lastTapTime = now;
-                }
-            }, {passive: true});
-
-            vBody.addEventListener('touchmove', e => {
-                resetNavFadeTimer();
-                if (e.touches.length === 2) {
-                    isMultiTouch = true;
-                    const dist = Math.hypot(
-                        e.touches[0].pageX - e.touches[1].pageX,
-                        e.touches[0].pageY - e.touches[1].pageY
-                    );
-                    scale = Math.min(Math.max(1, initialScale * (dist / initialPinchDist)), 4);
-                    requestAnimationFrame(() => updateTransform(false));
-                } else if (e.touches.length === 1) {
-                    const dx = e.touches[0].clientX - touchStartX;
-                    const dy = e.touches[0].clientY - touchStartY;
-                    totalTouchMove = Math.hypot(dx, dy);
-
-                    if (scale > 1) {
-                        pointX = e.touches[0].clientX - startX;
-                        pointY = e.touches[0].clientY - startY;
-                        requestAnimationFrame(() => updateTransform(false));
-                    }
-                }
-            }, {passive: true});
-
-            vBody.addEventListener('touchend', e => {
-                if (e.touches.length === 0) {
-                    const touchDuration = Date.now() - touchStartTime;
-
-                    // Clean side-tap navigation on mobile/touch:
-                    // Only trigger if scale <= 1.05 (not zoomed), no pinch gesture occurred,
-                    // touch movement was minimal (<15px), and touch duration was brief (<400ms).
-                    if (scale <= 1.05 && !isMultiTouch && totalTouchMove < 15 && touchDuration < 400) {
-                        const screenWidth = window.innerWidth;
-                        if (touchStartX < screenWidth * 0.3) {
-                            prevItem();
-                        } else if (touchStartX > screenWidth * 0.7) {
-                            nextItem();
-                        }
-                    } else if (scale === 1 && !isMultiTouch && totalTouchMove > 50) {
-                        const diffX = pointX;
-                        if (diffX < -60) nextItem();
-                        else if (diffX > 60) prevItem();
-                    }
-
-                    if (scale <= 1.05) resetZoom();
-                    isMultiTouch = false;
-                }
-            }, {passive: true});
-        }
-
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', init);
-        } else {
-            init();
-        }
-    </script>
-</body>
-</html>"""
 
 def create_tray_icon_image():
-    image = Image.new('RGBA', (64, 64), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(image)
-    draw.ellipse((4, 4, 60, 60), fill=(2, 132, 199, 255))
-    draw.arc((20, 14, 44, 38), 180, 0, fill=(255, 255, 255, 255), width=5)
-    draw.rounded_rectangle((16, 30, 48, 52), radius=4, fill=(255, 255, 255, 255))
-    draw.ellipse((29, 36, 35, 42), fill=(2, 132, 199, 255))
-    draw.rectangle((31, 40, 33, 46), fill=(2, 132, 199, 255))
-    return image
+    return draw_brand_mark(64)
+
 
 RESTART_REQUESTED = False
 
 
+def local_gallery_url() -> str:
+    return f"https://127.0.0.1:{HTTPS_PORT if HTTPS_PORT else PORT}"
+
+
+def lan_gallery_urls() -> list:
+    return [f"https://{address}:{HTTPS_PORT}" for address in LAN_IPS] if HTTPS_PORT else []
+
+
 def open_vault_browser():
-    target_port = HTTPS_PORT if HTTPS_PORT else PORT
-    webbrowser.open(f"https://127.0.0.1:{target_port}")
+    webbrowser.open(local_gallery_url())
+
+
+# The GUI session (status window) sets this to receive tray actions on its own thread.
+TRAY_POST = None
+BACKUP_RUNNING = threading.Event()
+
+
+def tray_notify(message: str, title: str = "CryptHaven"):
+    try:
+        if TRAY_ICON is not None and TRAY_ICON.HAS_NOTIFICATION:
+            TRAY_ICON.notify(message, title)
+    except Exception:
+        pass
+
 
 def on_open_browser(icon, item):
     open_vault_browser()
 
 
+def on_show_status(icon, item):
+    if TRAY_POST:
+        TRAY_POST("show")
+
+
+def copy_link_action(url):
+    def handler(icon, item):
+        try:
+            import crypthaven_launcher
+            copied = crypthaven_launcher.copy_to_clipboard(url)
+        except Exception:
+            copied = False
+        tray_notify(f"Copied {url}. Open it on a phone or tablet on the same Wi-Fi." if copied else f"Phone link: {url}")
+    return handler
+
+
 def on_cloud_backup_action(icon, item):
-    success, msg, path, count, copied_mb = perform_google_drive_backup()
-    if success:
-        print(f"--- SYSTEM TRAY CLOUD BACKUP SUCCESSFUL ---\n{msg}")
-    else:
-        print(f"--- SYSTEM TRAY CLOUD BACKUP ERROR ---\n{msg}")
+    if BACKUP_RUNNING.is_set():
+        tray_notify("A Google Drive backup is already running.")
+        return
+
+    def run():
+        BACKUP_RUNNING.set()
+        try:
+            tray_notify("Backing up the encrypted vault to Google Drive…")
+            success, msg, path, count, copied_mb = perform_google_drive_backup()
+            print(f"--- SYSTEM TRAY CLOUD BACKUP {'SUCCESSFUL' if success else 'ERROR'} ---\n{msg}")
+            tray_notify(msg, "Backup complete" if success else "Backup failed")
+        finally:
+            BACKUP_RUNNING.clear()
+    threading.Thread(target=run, daemon=True, name="drive-backup").start()
 
 
 def on_switch_vault(icon, item):
     global RESTART_REQUESTED
+    if TRAY_POST:
+        TRAY_POST("switch")
+        return
     print("--- SWITCHING VAULT FROM SYSTEM TRAY ---")
     RESTART_REQUESTED = True
     stop_servers()
@@ -4910,6 +3484,9 @@ def on_switch_vault(icon, item):
 
 def on_exit_server(icon, item):
     global RESTART_REQUESTED
+    if TRAY_POST:
+        TRAY_POST("quit")
+        return
     RESTART_REQUESTED = False
     print("--- EXITING ENCRYPTED VAULT SERVER FROM SYSTEM TRAY ---")
     stop_servers()
@@ -4935,12 +3512,56 @@ def stop_servers():
 
 
 class ThreadedHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    """Threaded listener with bounded connections and per-connection TLS handshakes.
+
+    The TLS handshake runs in the connection's worker thread under a timeout, so
+    an idle or slow client can never block ``accept()`` for everyone else.
+    """
+    # SO_REUSEADDR on Windows would let another process bind the same port.
+    allow_reuse_address = sys.platform != 'win32'
     daemon_threads = True
+    tls_context = None
+
+    def __init__(self, server_address, handler_class, bind_and_activate=True):
+        self._connection_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CONNECTIONS)
+        super().__init__(server_address, handler_class, bind_and_activate)
+
+    def server_bind(self):
+        if sys.platform == 'win32' and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def process_request(self, request, client_address):
+        if not self._connection_slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        worker = threading.Thread(target=self._serve_connection, args=(request, client_address), daemon=True)
+        worker.start()
+
+    def _serve_connection(self, request, client_address):
+        try:
+            if self.tls_context is not None:
+                request.settimeout(TLS_HANDSHAKE_TIMEOUT_SECONDS)
+                request = self.tls_context.wrap_socket(request, server_side=True)
+            request.settimeout(REQUEST_IDLE_TIMEOUT_SECONDS)
+            self.finish_request(request, client_address)
+        except (OSError, ssl.SSLError, ValueError):
+            pass
+        finally:
+            try:
+                self.shutdown_request(request)
+            finally:
+                self._connection_slots.release()
 
 
 class HTTPRedirectHandler(BaseHTTPRequestHandler):
     """HTTP handler that redirects all requests to HTTPS."""
+    timeout = REQUEST_IDLE_TIMEOUT_SECONDS
+    server_version = "CryptHaven"
+    sys_version = ""
+
+    def version_string(self):
+        return "CryptHaven"
 
     def log_message(self, format, *args):
         if sys.stderr is not None and hasattr(sys.stderr, 'write'):
@@ -4953,9 +3574,11 @@ class HTTPRedirectHandler(BaseHTTPRequestHandler):
         requested_host = self.headers.get('Host', '').split(':', 1)[0].strip().lower()
         allowed_hosts = {'localhost', '127.0.0.1', *(address.lower() for address in LAN_IPS)}
         host = requested_host if requested_host in allowed_hosts else LOCAL_IP
-        target = f"https://{host}:{HTTPS_PORT}{self.path}"
+        path = self.path if self.path.startswith('/') and not self.path.startswith('//') else '/'
+        target = f"https://{host}:{HTTPS_PORT}{path}"
         self.send_response(307)
         self.send_header('Location', target)
+        self.send_header('Content-Length', '0')
         self.end_headers()
 
     def do_POST(self):
@@ -5008,13 +3631,13 @@ def bind_https_server(start_port):
     for p in range(start_port, start_port + 20):
         try:
             s1 = ThreadedHTTPServer(('127.0.0.1', p), VaultGalleryHandler)
-            s1.socket = ctx.wrap_socket(s1.socket, server_side=True)
+            s1.tls_context = ctx
             servers.append(s1)
             actual_port = p
             for address in LAN_IPS:
                 try:
                     server = ThreadedHTTPServer((address, p), VaultGalleryHandler)
-                    server.socket = ctx.wrap_socket(server.socket, server_side=True)
+                    server.tls_context = ctx
                     servers.append(server)
                 except OSError as exc:
                     print(f"HTTPS LAN Listener Notice for {address}:{p}: {exc}")
@@ -5073,18 +3696,36 @@ def start_servers():
     return True, "Servers started successfully"
 
 
-def setup_system_tray():
+def build_tray_menu(gui_session: bool):
+    urls = lan_gallery_urls()
+    if len(urls) == 1:
+        phone = pystray.MenuItem("Copy phone link", copy_link_action(urls[0]))
+    else:
+        phone = pystray.MenuItem("Copy phone link", pystray.Menu(*[pystray.MenuItem(url, copy_link_action(url)) for url in urls]),
+                                 visible=bool(urls))
+    return pystray.Menu(
+        pystray.MenuItem("Open gallery", on_open_browser, default=True),
+        pystray.MenuItem("Show CryptHaven", on_show_status, visible=gui_session),
+        phone,
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Back up to Google Drive", on_cloud_backup_action),
+        pystray.MenuItem("Switch vault…", on_switch_vault),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Quit CryptHaven", on_exit_server),
+    )
+
+
+def setup_system_tray(detached=False):
+    """Show the notification-area icon. Detached, it runs on its own thread."""
     global TRAY_ICON
     try:
-        icon_image = create_tray_icon_image()
-        menu = pystray.Menu(
-            pystray.MenuItem("🌐 Open Web Gallery", on_open_browser),
-            pystray.MenuItem("🔄 Switch Vault", on_switch_vault),
-            pystray.MenuItem("☁️ Cloud Backup to Google Drive", on_cloud_backup_action),
-            pystray.MenuItem("🔒 Exit Server", on_exit_server)
-        )
-        TRAY_ICON = pystray.Icon("CryptHaven", icon_image, f"CryptHaven Server (HTTP:{PORT} HTTPS:{HTTPS_PORT})", menu)
-        TRAY_ICON.run()
+        vault_name = os.path.basename(os.path.normpath(VAULT_FOLDER)) if VAULT_FOLDER else "no vault"
+        TRAY_ICON = pystray.Icon("CryptHaven", create_tray_icon_image(), f"CryptHaven · {vault_name}"[:120],
+                                 build_tray_menu(gui_session=detached))
+        if detached:
+            TRAY_ICON.run_detached()
+        else:
+            TRAY_ICON.run()
     except Exception as e:
         print(f"System Tray Notice: {e}")
 
@@ -5140,6 +3781,17 @@ def run_packaged_self_test(report_path=None) -> int:
         root.update_idletasks()
         root.destroy()
         report["checks"]["tk"] = {"ok": patchlevel.startswith(('8.6.', '9.')), "patchlevel": patchlevel}
+
+        # The launcher windows are bundled and can lay out (hidden; nothing is shown).
+        import crypthaven_launcher
+        launcher_root = tkinter.Tk()
+        launcher_root.withdraw()
+        ui = crypthaven_launcher.UI(launcher_root, dark=True)
+        card = crypthaven_launcher.Card(launcher_root, ui)
+        crypthaven_launcher.Button(card.body, ui, "Open vault", None, "primary").pack()
+        ui.settle()
+        report["checks"]["launcher"] = {"ok": card.winfo_reqheight() > ui.px(36)}
+        launcher_root.destroy()
 
         test_dek = generate_dek()
         test_context = 'packaged-self-test'
@@ -5210,6 +3862,9 @@ def run_vault_cycle(selected_vault_dir=None):
     global RESTART_REQUESTED
     RESTART_REQUESTED = False
 
+    if GUI_MODE:
+        return run_gui_session()
+
     try:
         setup_system_tray()
     except Exception as e:
@@ -5227,6 +3882,60 @@ def run_vault_cycle(selected_vault_dir=None):
     stop_servers()
     return RESTART_REQUESTED
 
+
+GUI_MODE = False   # set in __main__: launcher + status window instead of a bare tray icon
+
+
+def tls_status_line() -> str:
+    """One plain sentence for the status window."""
+    status = TLS_POLICY_STATUS or {}
+    if status.get("hybrid_supported") and status.get("verified"):
+        lead = ("requires" if status.get("mode") == TLS_MODE_STRICT else "prefers")
+        return (f"HTTPS {lead} post-quantum hybrid key exchange (X25519MLKEM768). "
+                "The certificate is RSA-2048, so server authentication is classical.")
+    return f"HTTPS uses classical key exchange only ({status.get('reason') or 'this runtime has no hybrid support'})."
+
+
+def run_gui_session() -> bool:
+    """Status window on the main thread, tray icon on its own thread. True = switch vault."""
+    global TRAY_POST, RESTART_REQUESTED
+    import queue
+    try:
+        import crypthaven_launcher
+    except ImportError as exc:
+        print(f"Status window not available ({exc}); using the tray icon only.")
+        setup_system_tray()
+        stop_servers()
+        return RESTART_REQUESTED
+    actions = queue.Queue()
+    TRAY_POST = actions.put
+    setup_system_tray(detached=True)
+    lan_note = ("Phone access is off: CryptHaven was started with --loopback-only."
+                if not LAN_IPS and LOOPBACK_ONLY else
+                "Phone access is off: no home network (Wi-Fi or Ethernet) was found on this PC.")
+    try:
+        result = crypthaven_launcher.run_status_window(
+            version=VERSION, vault_path=VAULT_FOLDER, local_url=local_gallery_url(),
+            lan_urls=lan_gallery_urls(), lan_note=lan_note, tls_summary=tls_status_line(),
+            brand_mark=draw_brand_mark, open_gallery=open_vault_browser,
+            notify=tray_notify, actions=actions,
+        )
+    except Exception as exc:
+        print(f"Status window error: {exc}")
+        result = "quit"
+    finally:
+        TRAY_POST = None
+        if TRAY_ICON is not None:
+            try:
+                TRAY_ICON.stop()
+            except Exception:
+                pass
+    stop_servers()
+    RESTART_REQUESTED = result == "switch"
+    return RESTART_REQUESTED
+
+
+LOOPBACK_ONLY = False
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description="CryptHaven — Encrypted Media Vault Server")
@@ -5259,6 +3968,8 @@ if __name__ == '__main__':
     if args.loopback_only:
         LAN_IPS = []
         LOCAL_IP = '127.0.0.1'
+        LOOPBACK_ONLY = True
+    GUI_MODE = not args.headless and not args.no_browser
 
     ensure_single_instance()
 
