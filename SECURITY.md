@@ -40,7 +40,9 @@ CryptHaven v0.3.3 moves all vault cryptography into the browser. The local serve
 - **Writes.** Blobs are create-only and must carry the v3 header. Index updates use optimistic concurrency (`If-Match`). Migration and key rotation go through a journaled swap with recovery bundles and automatic rollback.
 - **Setup.** First-time setup (creating a vault, or enrolling the sign-in verifier after an upgrade) is accepted only from the PC itself.
 - **Paths.** All file access is confined to the vault's `data` directory, with validated identifiers.
-- **TLS key storage.** The certificate's private key is kept in `%APPDATA%\CryptHaven\tls`, encrypted with a passphrase that Windows DPAPI protects. It is no longer stored in the vault folder.
+- **TLS key storage.** The certificates' private keys are no longer stored in the vault folder. They are kept PKCS#8-encrypted in a per-user store.
+  - **Windows:** the store is `%APPDATA%\CryptHaven\tls`, and the passphrase is protected by DPAPI, bound to your Windows account.
+  - **Linux:** the store is `$XDG_CONFIG_HOME/CryptHaven/tls`, or `~/.config/...` when that is unset. There is no DPAPI, so the passphrase file and the keys are owner-only (`0600`), the same model as SSH host keys. Anyone with your user account or root can read them.
 
 ### Transport
 
