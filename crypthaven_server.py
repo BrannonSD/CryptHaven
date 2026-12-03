@@ -45,7 +45,7 @@ if sys.stdout is not None and hasattr(sys.stdout, 'reconfigure'):
 # ---------------------------------------------------------------------------
 
 # ── Configuration ──────────────────────────────────────────────────────────
-VERSION = "v0.3.2-alpha"
+VERSION = "v0.3.3-alpha"
 PORT = int(os.environ.get('CRYPTHAVEN_PORT', 8080))
 HTTPS_PORT = int(os.environ.get('CRYPTHAVEN_HTTPS_PORT', 8443))
 ALLOW_DOWNLOADS = os.environ.get('CRYPTHAVEN_ALLOW_DOWNLOADS', 'false').lower() == 'true'
@@ -731,53 +731,291 @@ def tls_certificate_is_current() -> bool:
         return False
 
 
+def build_self_signed_certificate_pair(common_name: str, lan_ips) -> tuple[bytes, bytes]:
+    """Return (private_key_pem, certificate_pem) for a 2048-bit RSA self-signed TLS certificate."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = issuer = x509.Name([
+        x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
+        x509.NameAttribute(NameOID.ORGANIZATION_NAME, "CryptHaven TLS"),
+        x509.NameAttribute(NameOID.COMMON_NAME, common_name),
+    ])
+
+    cert = x509.CertificateBuilder().subject_name(
+        subject
+    ).issuer_name(
+        issuer
+    ).public_key(
+        key.public_key()
+    ).serial_number(
+        x509.random_serial_number()
+    ).not_valid_before(
+        datetime.datetime.now(datetime.timezone.utc)
+    ).not_valid_after(
+        datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3650)
+    ).add_extension(
+        x509.SubjectAlternativeName([
+            x509.DNSName("localhost"),
+            x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+            *[x509.IPAddress(ipaddress.ip_address(address)) for address in lan_ips],
+        ]),
+        critical=False,
+    ).sign(key, hashes.SHA256())
+
+    private_key_bytes = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.TraditionalOpenSSL,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    return private_key_bytes, cert.public_bytes(serialization.Encoding.PEM)
+
+
 def generate_self_signed_ssl_certificate():
     """Auto-generate 2048-bit RSA Self-Signed TLS Certificate for 100% Encrypted Local HTTPS."""
     if tls_certificate_is_current():
         return True
 
     try:
-        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        subject = issuer = x509.Name([
-            x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
-            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "CryptHaven TLS"),
-            x509.NameAttribute(NameOID.COMMON_NAME, LOCAL_IP),
-        ])
-
-        cert = x509.CertificateBuilder().subject_name(
-            subject
-        ).issuer_name(
-            issuer
-        ).public_key(
-            key.public_key()
-        ).serial_number(
-            x509.random_serial_number()
-        ).not_valid_before(
-            datetime.datetime.now(datetime.timezone.utc)
-        ).not_valid_after(
-            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=3650)
-        ).add_extension(
-            x509.SubjectAlternativeName([
-                x509.DNSName("localhost"),
-                x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
-                *[x509.IPAddress(ipaddress.ip_address(address)) for address in LAN_IPS],
-            ]),
-            critical=False,
-        ).sign(key, hashes.SHA256())
-
-        private_key_bytes = key.private_bytes(
-            encoding=serialization.Encoding.PEM,
-            format=serialization.PrivateFormat.TraditionalOpenSSL,
-            encryption_algorithm=serialization.NoEncryption(),
-        )
+        private_key_bytes, certificate_bytes = build_self_signed_certificate_pair(LOCAL_IP, LAN_IPS)
         atomic_write(KEY_PATH, private_key_bytes, mode=0o600)
-        atomic_write(CERT_PATH, cert.public_bytes(serialization.Encoding.PEM), mode=0o644)
+        atomic_write(CERT_PATH, certificate_bytes, mode=0o644)
 
         print("🔒 Auto-generated 2048-bit RSA Self-Signed TLS Certificate & Key.")
         return True
     except Exception as e:
         print(f"SSL Generation Warning: {e}")
         return False
+
+
+# ── Transport Security: TLS key-exchange policy ────────────────────────────
+# Governs only the HTTPS listener. Vault data, the key envelope and their
+# on-disk formats are unaffected. Key exchange can be hybrid post-quantum
+# (X25519 + ML-KEM-768); the server certificate is still RSA-2048/SHA-256, so
+# server authentication remains classical.
+TLS_HYBRID_GROUP = "X25519MLKEM768"
+TLS_MODE_HYBRID = "hybrid"   # default: TLS 1.3 only, hybrid preferred, classical ECDHE fallback
+TLS_MODE_STRICT = "strict"   # TLS 1.3 only, hybrid required; classical-only handshakes rejected
+TLS_MODE_COMPAT = "compat"   # explicit legacy path: also accepts TLS 1.2 ECDHE clients
+TLS_MODES = (TLS_MODE_HYBRID, TLS_MODE_STRICT, TLS_MODE_COMPAT)
+TLS_MODE_ENV = "CRYPTHAVEN_TLS_MODE"
+# OpenSSL 3.5+ group-list syntax. "/" closes a preference tuple: with the hybrid
+# group alone in the first tuple, a client that supports it is moved to it
+# (via HelloRetryRequest if needed) even when it led with a classical key share.
+TLS_GROUP_POLICY = {
+    TLS_MODE_HYBRID: f"{TLS_HYBRID_GROUP}/X25519:secp256r1:secp384r1",
+    TLS_MODE_STRICT: TLS_HYBRID_GROUP,
+    TLS_MODE_COMPAT: f"{TLS_HYBRID_GROUP}/X25519:secp256r1:secp384r1",
+}
+# TLS 1.2 is only reachable in compat mode: forward-secret AEAD suites only.
+TLS_COMPAT_TLS12_CIPHERS = "ECDHE+AESGCM:ECDHE+CHACHA20:!aNULL:!eNULL"
+TLS_CLASSICAL_PROBE_GROUPS = "X25519:secp256r1:secp384r1"
+
+TLS_MODE = TLS_MODE_HYBRID
+TLS_POLICY_STATUS = {}
+
+
+class TLSPolicyError(RuntimeError):
+    """The requested TLS policy cannot be enforced; HTTPS must not start."""
+
+
+def resolve_tls_mode(cli_value=None, env_value=None) -> str:
+    """Choose the TLS mode. Unknown or conflicting settings fail closed."""
+    def normalize(value, source):
+        if value is None or not str(value).strip():
+            return None
+        normalized = str(value).strip().lower()
+        if normalized not in TLS_MODES:
+            raise TLSPolicyError(
+                f"Unknown TLS mode {value!r} from {source}. Expected one of: {', '.join(TLS_MODES)}."
+            )
+        return normalized
+
+    from_cli = normalize(cli_value, "--tls-mode")
+    from_env = normalize(env_value, TLS_MODE_ENV)
+    if from_cli and from_env and from_cli != from_env:
+        raise TLSPolicyError(
+            f"Conflicting TLS modes: --tls-mode {from_cli} and {TLS_MODE_ENV}={from_env}. "
+            "Refusing to start HTTPS until only one mode is requested."
+        )
+    return from_cli or from_env or TLS_MODE_HYBRID
+
+
+def tls_runtime_hybrid_support() -> tuple[bool, str]:
+    """Report whether this Python/OpenSSL runtime can configure and observe X25519MLKEM768."""
+    if not getattr(ssl, "HAS_TLSv1_3", False):
+        return False, f"{ssl.OPENSSL_VERSION} has no TLS 1.3 support"
+    if not hasattr(ssl.SSLContext, "set_groups") or not hasattr(ssl.SSLObject, "group"):
+        return False, (
+            f"Python {sys.version.split()[0]} lacks SSLContext.set_groups()/SSLSocket.group() "
+            "(Python 3.15+ is required)"
+        )
+    probe = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        probe.set_groups(TLS_HYBRID_GROUP)
+    except (ssl.SSLError, ValueError):
+        return False, f"{ssl.OPENSSL_VERSION} does not implement {TLS_HYBRID_GROUP} (OpenSSL 3.5+ is required)"
+    return True, ""
+
+
+def build_server_tls_context(mode: str, certfile: str, keyfile: str) -> ssl.SSLContext:
+    """Create the HTTPS server context for one TLS mode, or raise TLSPolicyError."""
+    if mode not in TLS_MODES:
+        raise TLSPolicyError(f"Unknown TLS mode {mode!r}.")
+    hybrid_supported, reason = tls_runtime_hybrid_support()
+    if mode == TLS_MODE_STRICT and not hybrid_supported:
+        raise TLSPolicyError(f"Strict TLS mode requires {TLS_HYBRID_GROUP} key exchange, but {reason}.")
+
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.options |= ssl.OP_NO_COMPRESSION | ssl.OP_CIPHER_SERVER_PREFERENCE | ssl.OP_NO_RENEGOTIATION
+    if mode == TLS_MODE_COMPAT:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_ciphers(TLS_COMPAT_TLS12_CIPHERS)
+    else:
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    if hybrid_supported:
+        ctx.set_groups(TLS_GROUP_POLICY[mode])
+    ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+    return ctx
+
+
+def _tls_memory_handshake(server_ctx: ssl.SSLContext, client_ctx: ssl.SSLContext):
+    """Run one in-process TLS handshake over memory BIOs; raise ssl.SSLError on rejection."""
+    client_in, client_out, server_in, server_out = (ssl.MemoryBIO() for _ in range(4))
+    client = client_ctx.wrap_bio(client_in, client_out, server_side=False, server_hostname="127.0.0.1")
+    server = server_ctx.wrap_bio(server_in, server_out, server_side=True)
+    client_done = server_done = False
+    for _ in range(16):
+        if not client_done:
+            try:
+                client.do_handshake()
+                client_done = True
+            except ssl.SSLWantReadError:
+                pass
+        server_in.write(client_out.read())
+        if not server_done:
+            try:
+                server.do_handshake()
+                server_done = True
+            except ssl.SSLWantReadError:
+                pass
+        client_in.write(server_out.read())
+        if client_done and server_done:
+            return server, client
+    raise ssl.SSLError("TLS self-check handshake did not complete")
+
+
+def _tls_probe_client_context(certificate_pem: str, groups: str, maximum_version=None) -> ssl.SSLContext:
+    """A certificate-validating client that trusts only the server's own certificate."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_verify_locations(cadata=certificate_pem)
+    ctx.set_groups(groups)
+    if maximum_version is not None:
+        ctx.maximum_version = maximum_version
+    return ctx
+
+
+def describe_certificate(certificate_pem: bytes) -> str:
+    """Summarize the authentication algorithm actually used by the server certificate."""
+    certificate = x509.load_pem_x509_certificate(certificate_pem)
+    public_key = certificate.public_key()
+    if isinstance(public_key, rsa.RSAPublicKey):
+        key_label = f"RSA-{public_key.key_size}"
+    else:
+        key_label = type(public_key).__name__
+    hash_algorithm = certificate.signature_hash_algorithm
+    hash_label = hash_algorithm.name.upper() if hash_algorithm is not None else "unknown hash"
+    if re.fullmatch(r"SHA\d+", hash_label):
+        hash_label = f"SHA-{hash_label[3:]}"
+    return f"{key_label} / {hash_label} self-signed (classical authentication, not post-quantum)"
+
+
+def verify_tls_policy(server_ctx: ssl.SSLContext, mode: str, certificate_pem: str) -> dict:
+    """Prove the live server context's key-exchange policy with real in-memory handshakes.
+
+    The probes run against the exact context object that wraps the listeners, in
+    the running interpreter (including a packaged executable), and validate the
+    certificate like a real client.
+    """
+    hybrid_supported, reason = tls_runtime_hybrid_support()
+    report = {
+        "mode": mode,
+        "python": sys.version.split()[0],
+        "openssl": ssl.OPENSSL_VERSION,
+        "hybrid_supported": hybrid_supported,
+        "probes": {},
+        "failures": [],
+    }
+    if not hybrid_supported:
+        report["verified"] = False
+        report["reason"] = reason
+        return report
+
+    expectations = {
+        # probe name: (client groups, client max TLS version, accept expected, group expected)
+        "hybrid_client": (TLS_HYBRID_GROUP, None, True, TLS_HYBRID_GROUP),
+        "hybrid_capable_classical_share_first": (f"X25519:{TLS_HYBRID_GROUP}", None, True, TLS_HYBRID_GROUP),
+        "classical_only_tls13_client": (TLS_CLASSICAL_PROBE_GROUPS, None, mode != TLS_MODE_STRICT, None),
+        "tls12_only_client": ("X25519:secp256r1", ssl.TLSVersion.TLSv1_2, mode == TLS_MODE_COMPAT, None),
+    }
+    for name, (groups, maximum_version, expect_accept, expect_group) in expectations.items():
+        try:
+            client_ctx = _tls_probe_client_context(certificate_pem, groups, maximum_version)
+            server, client = _tls_memory_handshake(server_ctx, client_ctx)
+            outcome = {
+                "accepted": True,
+                "version": server.version(),
+                "group": server.group(),
+                "client_group": client.group(),
+            }
+        except ssl.SSLError as exc:
+            outcome = {"accepted": False, "error": exc.reason or str(exc)}
+        report["probes"][name] = outcome
+        if outcome["accepted"] != expect_accept:
+            report["failures"].append(
+                f"{name}: expected {'accepted' if expect_accept else 'rejected'}, got {outcome}"
+            )
+        elif expect_group and outcome.get("group") != expect_group:
+            report["failures"].append(f"{name}: expected group {expect_group}, got {outcome.get('group')}")
+    report["verified"] = not report["failures"]
+    return report
+
+
+def prepare_https_context() -> ssl.SSLContext:
+    """Build and self-verify the HTTPS context for TLS_MODE; raise TLSPolicyError if unenforceable."""
+    global TLS_POLICY_STATUS
+    ctx = build_server_tls_context(TLS_MODE, CERT_PATH, KEY_PATH)
+    with open(CERT_PATH, "rb") as cert_file:
+        certificate_pem = cert_file.read()
+    report = verify_tls_policy(ctx, TLS_MODE, certificate_pem.decode("ascii"))
+    report["certificate"] = describe_certificate(certificate_pem)
+    report["minimum_tls_version"] = "TLSv1.2" if TLS_MODE == TLS_MODE_COMPAT else "TLSv1.3"
+    report["groups"] = TLS_GROUP_POLICY[TLS_MODE] if report["hybrid_supported"] else "OpenSSL defaults"
+    if report["hybrid_supported"] and not report["verified"]:
+        raise TLSPolicyError(
+            f"TLS {TLS_MODE} policy self-check failed; refusing to serve HTTPS: " + "; ".join(report["failures"])
+        )
+    TLS_POLICY_STATUS = report
+    return ctx
+
+
+def tls_policy_summary() -> str:
+    """One human-readable line describing the enforced HTTPS key-exchange policy."""
+    status = TLS_POLICY_STATUS
+    if not status:
+        return "TLS policy not initialized"
+    if not status.get("hybrid_supported"):
+        return (
+            f"mode={status['mode']}, {status['minimum_tls_version']}+, CLASSICAL key exchange only "
+            f"({status.get('reason')})"
+        )
+    fallback = {
+        TLS_MODE_STRICT: "classical-only clients rejected",
+        TLS_MODE_HYBRID: "classical TLS 1.3 fallback allowed",
+        TLS_MODE_COMPAT: "classical TLS 1.2/1.3 fallback allowed",
+    }[status["mode"]]
+    return (
+        f"mode={status['mode']}, {status['minimum_tls_version']}+, prefers {TLS_HYBRID_GROUP}, "
+        f"{fallback}; self-check {'passed' if status.get('verified') else 'FAILED'} ({status['openssl']})"
+    )
 
 # ── v2 Encryption Core (AES-256-GCM + DEK/KEK) ───────────────────────────
 
@@ -1749,6 +1987,27 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
                 if FAILED_LOGINS[client_ip]['count'] >= 5:
                     FAILED_LOGINS[client_ip]['lockout_until'] = now + 900
 
+    def connection_tls_summary(self) -> dict:
+        """Describe the TLS parameters negotiated on this connection, as seen by the server."""
+        connection = self.request if isinstance(getattr(self, 'request', None), ssl.SSLSocket) else None
+        group = None
+        if connection is not None and hasattr(connection, 'group'):
+            try:
+                group = connection.group()
+            except (ssl.SSLError, ValueError):
+                group = None
+        cipher = connection.cipher() if connection is not None else None
+        return {
+            'tls_version': connection.version() if connection is not None else None,
+            'cipher': cipher[0] if cipher else None,
+            'key_exchange_group': group,
+            'hybrid_post_quantum_key_exchange': group == TLS_HYBRID_GROUP,
+            'server_tls_mode': TLS_POLICY_STATUS.get('mode', TLS_MODE),
+            'server_policy': tls_policy_summary(),
+            'certificate': TLS_POLICY_STATUS.get('certificate'),
+            'post_quantum_authentication': False,
+        }
+
     def is_https_request(self) -> bool:
         """Check if request is over HTTPS."""
         if hasattr(self, 'request') and isinstance(self.request, ssl.SSLSocket):
@@ -2364,6 +2623,13 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
         
         if parsed.path == '/login':
             self.send_html(HTML_LOGIN)
+            return
+
+        if parsed.path == '/api/tls_status':
+            # Pre-login on purpose: lets a phone confirm the negotiated key
+            # exchange before a password is typed. Reports only this
+            # connection's TLS parameters and the server policy.
+            self.send_json(self.connection_tls_summary())
             return
 
         if parsed.path == '/api/vault_status':
@@ -4728,15 +4994,19 @@ def bind_https_server(start_port):
     if not generate_self_signed_ssl_certificate():
         return [], None
 
+    # One context, built and self-verified before any socket is bound, wraps
+    # every listener. TLSPolicyError propagates so HTTPS never starts weaker
+    # than the requested mode.
+    try:
+        ctx = prepare_https_context()
+    except (ssl.SSLError, OSError, ValueError) as exc:
+        raise TLSPolicyError(f"Could not build the HTTPS TLS context: {exc}") from exc
+
     servers = []
     actual_port = None
 
     for p in range(start_port, start_port + 20):
         try:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-            ctx.load_cert_chain(certfile=CERT_PATH, keyfile=KEY_PATH)
-
             s1 = ThreadedHTTPServer(('127.0.0.1', p), VaultGalleryHandler)
             s1.socket = ctx.wrap_socket(s1.socket, server_side=True)
             servers.append(s1)
@@ -4771,13 +5041,19 @@ def start_servers():
     SERVER_HTTP_LISTENERS = http_servers
     SERVER_HTTPD = http_servers[0]
 
-    https_servers, actual_https_port = bind_https_server(HTTPS_PORT)
+    try:
+        https_servers, actual_https_port = bind_https_server(HTTPS_PORT)
+    except TLSPolicyError as exc:
+        https_servers, actual_https_port = [], None
+        https_error = f"HTTPS was not started: {exc}"
+    else:
+        https_error = f"Could not bind HTTPS server to any port between {HTTPS_PORT}-{HTTPS_PORT + 20}."
     if not https_servers:
         for server in http_servers:
             server.server_close()
         SERVER_HTTP_LISTENERS = []
         SERVER_HTTPD = None
-        return False, f"Could not bind HTTPS server to any port between {HTTPS_PORT}-{HTTPS_PORT + 20}."
+        return False, https_error
     HTTPS_PORT = actual_https_port
     SERVER_HTTPS_LISTENERS = https_servers
     SERVER_HTTPS = https_servers[0]
@@ -4813,6 +5089,85 @@ def setup_system_tray():
         print(f"System Tray Notice: {e}")
 
 
+AUTO_OPEN_BROWSER = True
+
+
+def show_startup_error(message: str):
+    """Report a fatal startup problem in the GUI (windowed builds have no console)."""
+    print(f"Server Startup Error: {message}")
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showerror("CryptHaven Server Error", message)
+        root.destroy()
+    except Exception:
+        pass
+
+
+def run_tls_self_test() -> dict:
+    """Verify every TLS mode in this runtime against a throwaway certificate."""
+    results = {}
+    with tempfile.TemporaryDirectory(prefix="crypthaven_tls_selftest_") as temp_dir:
+        key_pem, certificate_pem = build_self_signed_certificate_pair("127.0.0.1", [])
+        cert_path = os.path.join(temp_dir, "cert.pem")
+        key_path = os.path.join(temp_dir, "key.pem")
+        with open(cert_path, "wb") as cert_file:
+            cert_file.write(certificate_pem)
+        with open(key_path, "wb") as key_file:
+            key_file.write(key_pem)
+        for mode in TLS_MODES:
+            try:
+                ctx = build_server_tls_context(mode, cert_path, key_path)
+                results[mode] = verify_tls_policy(ctx, mode, certificate_pem.decode("ascii"))
+            except TLSPolicyError as exc:
+                results[mode] = {"mode": mode, "verified": False, "error": str(exc)}
+        results["certificate"] = describe_certificate(certificate_pem)
+    return results
+
+
+def run_packaged_self_test(report_path=None) -> int:
+    """Packaged-build self-test: Tk, AES-GCM tamper detection, and the TLS policy runtime."""
+    import tkinter
+
+    report = {"version": VERSION, "python": sys.version, "openssl": ssl.OPENSSL_VERSION,
+              "frozen": bool(getattr(sys, "frozen", False)), "checks": {}}
+    try:
+        root = tkinter.Tk()
+        root.withdraw()
+        patchlevel = root.tk.eval('info patchlevel')
+        root.update_idletasks()
+        root.destroy()
+        report["checks"]["tk"] = {"ok": patchlevel.startswith(('8.6.', '9.')), "patchlevel": patchlevel}
+
+        test_dek = generate_dek()
+        test_context = 'packaged-self-test'
+        test_payload = vault_encrypt(b'CryptHaven self-test', test_dek, test_context)
+        round_trip = vault_decrypt(test_payload, test_dek, context=test_context) == b'CryptHaven self-test'
+        tampered_payload = test_payload[:-1] + bytes([test_payload[-1] ^ 1])
+        try:
+            vault_decrypt(tampered_payload, test_dek, context=test_context)
+            tamper_rejected = False
+        except Exception:
+            tamper_rejected = True
+        report["checks"]["aes_gcm"] = {"ok": round_trip and tamper_rejected}
+
+        tls_results = run_tls_self_test()
+        report["checks"]["tls"] = {
+            "ok": all(tls_results[mode].get("verified") for mode in TLS_MODES),
+            "results": tls_results,
+        }
+    except Exception as exc:
+        report["checks"]["exception"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    report["ok"] = bool(report["checks"]) and all(check["ok"] for check in report["checks"].values())
+    if report_path:
+        with open(report_path, "w", encoding="utf-8") as report_file:
+            json.dump(report, report_file, indent=2)
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
 def run_vault_cycle(selected_vault_dir=None):
     """Run one cycle of vault selection -> server start -> tray icon loop."""
     if not selected_vault_dir:
@@ -4827,15 +5182,7 @@ def run_vault_cycle(selected_vault_dir=None):
 
     success, msg = start_servers()
     if not success:
-        try:
-            import tkinter as tk
-            from tkinter import messagebox
-            root = tk.Tk()
-            root.withdraw()
-            messagebox.showerror("CryptHaven Server Error", msg)
-            root.destroy()
-        except Exception:
-            print(f"Server Startup Error: {msg}")
+        show_startup_error(msg)
         return False
 
     print(f"=======================================================================")
@@ -4846,6 +5193,8 @@ def run_vault_cycle(selected_vault_dir=None):
     else:
         print("  LAN Access:   No RFC1918 network interface detected")
     print(f"  Local Access: https://127.0.0.1:{HTTPS_PORT}")
+    print(f"  TLS Policy:   {tls_policy_summary()}")
+    print(f"  Certificate:  {TLS_POLICY_STATUS.get('certificate')}")
     print(f"  Vault Directory: {VAULT_FOLDER}")
     print(f"  Remote Shutdown: {'ENABLED' if ENABLE_REMOTE_SHUTDOWN else 'disabled'}")
     print(f"=======================================================================")
@@ -4855,7 +5204,8 @@ def run_vault_cycle(selected_vault_dir=None):
         time.sleep(0.5)
         open_vault_browser()
 
-    threading.Thread(target=auto_open_browser, daemon=True).start()
+    if AUTO_OPEN_BROWSER:
+        threading.Thread(target=auto_open_browser, daemon=True).start()
 
     global RESTART_REQUESTED
     RESTART_REQUESTED = False
@@ -4883,29 +5233,32 @@ if __name__ == '__main__':
     parser.add_argument("--vault-dir", type=str, help="Path to vault folder (bypasses launcher UI)")
     parser.add_argument("--headless", action="store_true", help="Run in headless mode without GUI launcher")
     parser.add_argument("--version", action="version", version=VERSION)
+    parser.add_argument(
+        "--tls-mode", choices=TLS_MODES, default=None,
+        help=f"HTTPS key-exchange policy (default {TLS_MODE_HYBRID}; also {TLS_MODE_ENV}). "
+             f"{TLS_MODE_STRICT}: require {TLS_HYBRID_GROUP}. {TLS_MODE_COMPAT}: also allow TLS 1.2 legacy clients."
+    )
+    parser.add_argument("--no-browser", action="store_true", help="Do not open the default browser after start")
+    parser.add_argument("--loopback-only", action="store_true",
+                        help="Listen on 127.0.0.1 only (no LAN listeners), e.g. for local testing")
     parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--self-test-report", type=str, default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if args.self_test:
-        import tkinter
+        raise SystemExit(run_packaged_self_test(args.self_test_report))
 
-        root = tkinter.Tk()
-        root.withdraw()
-        assert root.tk.eval('info patchlevel').startswith('8.6.')
-        root.update_idletasks()
-        root.destroy()
-        test_dek = generate_dek()
-        test_context = 'packaged-self-test'
-        test_payload = vault_encrypt(b'CryptHaven self-test', test_dek, test_context)
-        assert vault_decrypt(test_payload, test_dek, context=test_context) == b'CryptHaven self-test'
-        tampered_payload = test_payload[:-1] + bytes([test_payload[-1] ^ 1])
-        try:
-            vault_decrypt(tampered_payload, test_dek, context=test_context)
-        except Exception:
-            pass
-        else:
-            raise AssertionError("AES-GCM tamper detection failed")
-        raise SystemExit(0)
+    try:
+        TLS_MODE = resolve_tls_mode(args.tls_mode, os.environ.get(TLS_MODE_ENV))
+    except TLSPolicyError as exc:
+        show_startup_error(str(exc))
+        raise SystemExit(2)
+
+    if args.no_browser:
+        AUTO_OPEN_BROWSER = False
+    if args.loopback_only:
+        LAN_IPS = []
+        LOCAL_IP = '127.0.0.1'
 
     ensure_single_instance()
 

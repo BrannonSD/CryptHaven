@@ -17,7 +17,7 @@ CryptHaven v0.3.0+ uses the following cryptographic primitives:
 - **Versioned DEK/KEK envelope** with atomic replacement (password changes do not re-encrypt media)
 - **Context-bound v3 ciphertexts** that authenticate whether data belongs to the index, a media ID, or a thumbnail ID
 - **CSRF** token protection on all state-changing endpoints
-- **TLS 1.2+** with HSTS for transport security
+- **TLS 1.3** with HSTS for transport security (v0.3.3+). Key exchange prefers hybrid post-quantum `X25519MLKEM768`. Strict mode requires it; compat mode explicitly re-enables TLS 1.2.
 
 Legacy v0.1.x vaults using Fernet (AES-128-CBC + HMAC-SHA256) and v0.2.x vaults using AES-GCM without context binding remain readable. Both can be migrated to v3 through the authenticated admin workflow.
 
@@ -26,6 +26,12 @@ The migration performs a strict preflight before changing live data. Every index
 v0.3.1 adds an authenticated integrity scanner and narrowly scoped repair workflow. It never invents missing media content: thumbnail references may be cleared for regeneration, missing media records require explicit confirmation, and unindexed ciphertext is quarantined rather than deleted. Each repair preserves the encrypted pre-repair index and a manifest in `vault_recovery`.
 
 LAN listeners are restricted to loopback and detected RFC1918 addresses. CGNAT and tunnel ranges such as Cloudflare WARP's `100.64.0.0/10` are not treated as trusted LAN addresses. CryptHaven regenerates its self-signed certificate when the certificate/key pair is invalid, near expiry, mismatched, or missing an active LAN address from its subject-alternative names.
+
+v0.3.3 changes only the HTTPS transport. TLS is provided by Python's `ssl` module backed by OpenSSL 3.5 (bundled in the Windows EXE). CryptHaven implements no cryptography of its own.
+
+- **Hybrid key exchange.** `X25519MLKEM768` protects recorded LAN traffic against future quantum decryption. Server authentication still relies on the RSA-2048 self-signed certificate and is therefore classical.
+- **Verified before serving.** The chosen mode is checked with in-process handshakes before any listener binds. HTTPS refuses to start if the policy cannot be enforced.
+- **Further detail.** See `docs/TRANSPORT_SECURITY.md` for the modes, verification steps and the remaining classical components.
 
 Users should still keep an independent, offline or otherwise separately protected backup before migration. Transactional recovery protects against application interruption; it does not replace disaster recovery for disk failure, filesystem corruption, malware, or operator deletion.
 

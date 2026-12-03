@@ -1,6 +1,6 @@
 # 🛡️ CryptHaven
 
-[![Version](https://img.shields.io/badge/version-v0.3.2--alpha-blue.svg)](https://github.com/BrannonSD/CryptHaven/releases)
+[![Version](https://img.shields.io/badge/version-v0.3.3--alpha-blue.svg)](https://github.com/BrannonSD/CryptHaven/releases)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Encryption: AES-256-GCM](https://img.shields.io/badge/Encryption-AES--256--GCM-green.svg)](#security-architecture)
@@ -35,7 +35,11 @@ CryptHaven is designed to protect vault contents at rest while the vault is lock
 - **Key Derivation**: Argon2id (time_cost=3, memory_cost=64MB, parallelism=4) with unique 256-bit salt per vault.
 - **Key Architecture**: A versioned, atomically replaced DEK/KEK envelope keeps password changes recoverable without re-encrypting media.
 - **Encryption**: AES-256-GCM authenticated encryption for all media files at rest, with v3 associated data binding ciphertext to its index/media identifier.
-- **Transport Security**: Self-signed TLS 1.2+ certificates with HSTS for local HTTPS. HTTP automatically redirects to HTTPS.
+- **Transport Security**: TLS 1.3 by default, preferring hybrid post-quantum key exchange (`X25519MLKEM768`), with HSTS. HTTP automatically redirects to HTTPS.
+  - `--tls-mode strict` rejects any client that cannot use the hybrid group.
+  - `--tls-mode compat` is an explicit path for TLS 1.2-only devices.
+  - The self-signed certificate is RSA-2048, so server authentication remains classical.
+  - See [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md).
 - **Web Security**: CSRF tokens, secure HTTP headers (CSP, HSTS, X-Frame-Options, X-Content-Type-Options), rate limiting, HttpOnly/Secure/SameSite cookies.
 - **Path Traversal Protection**: All file-serving endpoints use canonicalized path validation.
 
@@ -46,7 +50,7 @@ CryptHaven is designed to protect vault contents at rest while the vault is lock
 ## 🚀 Quick Start
 
 ### Executable Download (Windows)
-Download pre-built standalone binaries from the **[Releases](https://github.com/BrannonSD/CryptHaven/releases)** section (`CryptHaven-v0.3.2-alpha.exe`).
+Download pre-built standalone binaries from the **[Releases](https://github.com/BrannonSD/CryptHaven/releases)** section (`CryptHaven-v0.3.3-alpha.exe`). To build the EXE locally, run `tools/build_windows.ps1`.
 
 ### Running from Source
 
@@ -60,6 +64,7 @@ Download pre-built standalone binaries from the **[Releases](https://github.com/
    ```bash
    pip install -r requirements.txt
    ```
+   Hybrid post-quantum key exchange needs Python 3.15+ with OpenSSL 3.5+. On older interpreters, the default mode runs with classical key exchange and says so, and strict mode refuses to start.
 
 3. **Launch the server:**
    ```bash
@@ -109,7 +114,11 @@ Customize CryptHaven using launcher toggles, environment variables, or CLI flags
 - **CLI Arguments**:
   - `--vault-dir <path>`: Directly launch the specified vault directory.
   - `--headless`: Run in headless mode without opening the GUI launcher window.
+  - `--tls-mode hybrid|strict|compat`: HTTPS key-exchange policy (default `hybrid`). See [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md).
+  - `--no-browser`: Do not open the default browser after the server starts.
+  - `--loopback-only`: Listen on `127.0.0.1` only, with no LAN listeners. Useful for local testing.
 - **Environment Variables**:
+  - `CRYPTHAVEN_TLS_MODE`: Same values as `--tls-mode`. If both are set and differ, CryptHaven refuses to start.
   - `CRYPTHAVEN_PORT`: Custom HTTP port (default `8080`).
   - `CRYPTHAVEN_HTTPS_PORT`: Custom HTTPS port (default `8443`).
   - `CRYPTHAVEN_ALLOW_DOWNLOADS`: Set `true` to default-enable media downloads.
