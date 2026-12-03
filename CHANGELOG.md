@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.3.4-alpha - 2026-12-03
+
+### Remote access through Cloudflare Tunnel + Access
+
+- **Tunnel listener.** `--tunnel-port <port>` (or `CRYPTHAVEN_TUNNEL_PORT`) adds an opt-in HTTPS listener on `127.0.0.1` for a cloudflared connector. It is off by default, and CryptHaven stays LAN-only without it.
+  - Requests on it are never treated as "this computer", so vault creation and the first sign-in setup stay PC-only.
+  - Failed sign-ins are rate-limited per visitor (`CF-Connecting-IP`).
+  - Settings and the lock badge report the browser's real TLS to Cloudflare (from `/cdn-cgi/trace`) and say that it ends at Cloudflare.
+- **`tools/remote_vault.ps1` (Windows).** `init` once, then `start`, `status`, `stop` and `backup`, with double-click launchers.
+  - `start` refuses unless the folder is a vault, nothing else is running, the port is free and the EXE matches its recorded SHA-256.
+  - On a vault's first run, `start` waits for the one-time unlock on the PC.
+  - It connects the tunnel over post-quantum QUIC, falling back to HTTP/2 with a warning.
+  - It confirms that the public address answers with Cloudflare Access's login. If it answers with anything else, both processes are stopped.
+  - The server and tunnel run detached and survive the window that started them.
+  - `stop` finds them by path and command line, never by process ID alone.
+  - `backup` verifies every file by SHA-256 before `-ReplaceOld` removes older backups.
+- **`docs/REMOTE_ACCESS.md`.** Everyday use, setup, the trust model per leg, limits and troubleshooting.
+
+### Other changes
+
+- **Favorites.** The star responds at once and saves in the background. It reverts if the save fails, which matters on slow remote links.
+- **Responses.** Every response carries `Cache-Control: no-transform`, so proxies never rewrite the gallery's code.
+- **Server output.** Output is line-buffered, so redirected logs are complete even after a forced stop.
+- **E2E.** `tools/e2e_smoke.py` accepts extra request headers (`CRYPTHAVEN_E2E_HEADERS`) for testing through Access. Its settings check reads the exact badges.
+
 ## v0.3.3-alpha - 2026-12-03 (release candidate)
 
 ### Zero-knowledge gallery

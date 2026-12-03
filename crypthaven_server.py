@@ -36,8 +36,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from argon2.low_level import hash_secret_raw, Type as Argon2Type
 
 pillow_heif.register_heif_opener()
-if sys.stdout is not None and hasattr(sys.stdout, 'reconfigure'):
-    sys.stdout.reconfigure(encoding='utf-8')
+# Line-buffered, so redirected output (remote_vault.ps1's logs, a Linux service
+# journal) is complete even after a forced stop. Frozen builds ignore PYTHONUNBUFFERED.
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, 'reconfigure'):
+        _stream.reconfigure(encoding='utf-8', line_buffering=True)
 
 # ---------------------------------------------------------------------------
 #  CryptHaven — Encrypted Media Vault Server
@@ -45,7 +48,7 @@ if sys.stdout is not None and hasattr(sys.stdout, 'reconfigure'):
 # ---------------------------------------------------------------------------
 
 # ── Configuration ──────────────────────────────────────────────────────────
-VERSION = "v0.3.3-alpha"
+VERSION = "v0.3.4-alpha"
 PORT = int(os.environ.get('CRYPTHAVEN_PORT', 8080))
 HTTPS_PORT = int(os.environ.get('CRYPTHAVEN_HTTPS_PORT', 8443))
 ALLOW_DOWNLOADS = os.environ.get('CRYPTHAVEN_ALLOW_DOWNLOADS', 'false').lower() == 'true'
