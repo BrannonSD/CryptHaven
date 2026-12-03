@@ -514,7 +514,9 @@ def run(browser_name, base, password, out, mutations):
             lock(s)
             ok = not s.problems
         except (AssertionError, PlaywrightError) as exc:
-            s.problems.append(f"FAILED: {type(exc).__name__}: {str(exc).splitlines()[0][:300]}")
+            # Keep Playwright's call log: it names the element that blocked an action.
+            detail = "\n      ".join(line[:240] for line in str(exc).splitlines()[:30])
+            s.problems.append(f"FAILED: {type(exc).__name__}: {detail}")
             try:
                 s.shot("zz-failure")
             except PlaywrightError:
