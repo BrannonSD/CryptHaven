@@ -1,135 +1,221 @@
-# 🛡️ CryptHaven
+<p align="center">
+  <img src="docs/brand/banner.png" alt="CryptHaven — your private photo and video gallery, decrypted only on your device" width="100%">
+</p>
 
-[![Version](https://img.shields.io/badge/version-v0.3.3--alpha-blue.svg)](https://github.com/BrannonSD/CryptHaven/releases)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Encryption: AES-256-GCM](https://img.shields.io/badge/Encryption-AES--256--GCM-green.svg)](#security-architecture)
-[![KDF: Argon2id](https://img.shields.io/badge/KDF-Argon2id-green.svg)](#security-architecture)
+<p align="center">
+  <a href="https://github.com/BrannonSD/CryptHaven/releases"><img alt="Version" src="https://img.shields.io/badge/version-v0.3.3--alpha-2f81f7?style=flat-square"></a>
+  <img alt="Windows" src="https://img.shields.io/badge/host-Windows%2010%2F11-0078d4?style=flat-square">
+  <img alt="Zero-knowledge" src="https://img.shields.io/badge/server-zero--knowledge-16a34a?style=flat-square">
+  <img alt="AES-256-GCM" src="https://img.shields.io/badge/at%20rest-AES--256--GCM-16a34a?style=flat-square">
+  <img alt="Post-quantum TLS" src="https://img.shields.io/badge/TLS-X25519MLKEM768-7c3aed?style=flat-square">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-eab308?style=flat-square"></a>
+</p>
 
-> **Self-hosted encrypted media vault server — password-protected AES-256-GCM encryption for photos and videos with a responsive local web gallery.**
+<p align="center">
+  <b>A self-hosted photo and video library for your home network.</b><br>
+  Your PC stores only ciphertext. Your browser holds the key and decrypts on the device you are holding.
+</p>
 
-CryptHaven is a self-hosted media vault server that keeps your personal photos and videos encrypted at rest on your machine while serving a responsive local web gallery across your home LAN.
-
----
-
-## ✨ Features
-
-- **🗃️ Multi-Vault Launcher UI**: Select, open, or transform any directory into a media vault from a single Windows GUI launcher.
-- **📶 Reliable LAN Discovery**: Wi-Fi and Ethernet listeners ignore Cloudflare WARP and other CGNAT tunnel addresses, bind every detected private LAN address, and keep generated TLS certificates synchronized with those addresses.
-- **🔒 Encrypted at Rest**: All media is encrypted using AES-256-GCM with Argon2id key derivation and a DEK/KEK key architecture.
-- **📱 Responsive Local Web Gallery**: Full-screen media viewer with pinch-to-zoom, touch navigation, auto-fading controls, and side-tap zone navigation.
-- **🛡️ Configurable DRM & Download Controls**: Toggle media downloading and saving permissions per vault session directly from the launcher.
-- **🔄 System Tray Integration & Vault Switching**: Switch vaults on the fly or manage server actions from the Windows system tray.
-- **📁 Folder Management & Bulk Actions**: Organize media into subfolders with multi-select bulk move, delete, and export.
-- **🔍 Search & Duplicate Cleaner**: Search files by name and identify duplicate files to reclaim storage space.
-- **🩺 Vault Integrity & Repair**: Inventory missing media, missing thumbnails, orphaned ciphertext, unexpected data entries, and identifier conflicts with conservative, recovery-backed repair actions.
-- **☁️ Google Drive Backup**: Optional encrypted cloud backup for vault datasets.
-- **🔑 Privacy & Access Security**: Passcode authentication, CSRF protection, automatic 15-minute inactivity lock, rate-limiting, and HttpOnly/Secure/SameSite session cookies.
+<p align="center">
+  <img src="docs/screenshots/gallery-desktop.jpg" alt="The CryptHaven gallery on a desktop browser" width="100%">
+</p>
 
 ---
 
-## 🏗️ Security Architecture
+## Why CryptHaven
 
-CryptHaven is designed to protect vault contents at rest while the vault is locked. It is not a zero-knowledge service: the local server receives the password and holds decrypted keys and media while serving an unlocked vault.
+Most "private" galleries encrypt your files on disk, then decrypt them on the server whenever you look at them. CryptHaven works the other way round.
 
-- **Key Derivation**: Argon2id (time_cost=3, memory_cost=64MB, parallelism=4) with unique 256-bit salt per vault.
-- **Key Architecture**: A versioned, atomically replaced DEK/KEK envelope keeps password changes recoverable without re-encrypting media.
-- **Encryption**: AES-256-GCM authenticated encryption for all media files at rest, with v3 associated data binding ciphertext to its index/media identifier.
-- **Transport Security**: TLS 1.3 by default, preferring hybrid post-quantum key exchange (`X25519MLKEM768`), with HSTS. HTTP automatically redirects to HTTPS.
-  - `--tls-mode strict` rejects any client that cannot use the hybrid group.
-  - `--tls-mode compat` is an explicit path for TLS 1.2-only devices.
-  - The self-signed certificate is RSA-2048, so server authentication remains classical.
-  - See [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md).
-- **Web Security**: CSRF tokens, secure HTTP headers (CSP, HSTS, X-Frame-Options, X-Content-Type-Options), rate limiting, HttpOnly/Secure/SameSite cookies.
-- **Path Traversal Protection**: All file-serving endpoints use canonicalized path validation.
+- **The server never sees your password.** You type it into the browser. The browser derives the key with Argon2id and sends the server only a one-way sign-in token.
+- **The server never holds a key.** The key that unlocks your library is unwrapped inside the browser, as a non-extractable WebCrypto key. A static test in the suite fails if the request handler can even reference decryption code.
+- **Decrypted photos never cross the network.** The PC serves encrypted blobs. Thumbnails, photos, videos and the file index are decrypted in your browser's memory, and dropped when you lock or close the tab.
+- **Uploads are encrypted before they leave your phone.** New photos are encrypted in the browser and stored as written.
+- **Post-quantum transport on top.** HTTPS prefers the hybrid `X25519MLKEM768` key exchange, and browsers that support ML-DSA (Edge 158 does) are also shown an ML-DSA-65 certificate. That makes the whole connection post-quantum.
 
-*Note: CryptHaven is designed for trusted local-LAN use and should not be directly exposed to the public internet. Its automatically generated self-signed TLS certificate encrypts traffic but does not provide publicly trusted server identity; install/trust the intended certificate before relying on it against an active LAN attacker.*
+Read the full design and its limits in **[docs/ZERO_KNOWLEDGE.md](docs/ZERO_KNOWLEDGE.md)**.
 
----
+## A gallery you will actually enjoy using
 
-## 🚀 Quick Start
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/live-viewer-desktop.jpg" alt="Viewing a Live Photo"></td>
+    <td width="50%"><img src="docs/screenshots/player-desktop.jpg" alt="The built-in video player"></td>
+  </tr>
+  <tr>
+    <td><b>Live Photos.</b> They play as you open them, play with sound while you press and hold, and play again from the <code>LIVE</code> badge.</td>
+    <td><b>A real video player.</b> Seek bar with buffering, volume, speed, loop, picture-in-picture and full screen. Keyboard and touch gestures, and it remembers where you stopped.</td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/selection-desktop.jpg" alt="Selecting several items"></td>
+    <td><img src="docs/screenshots/settings-desktop.png" alt="Settings and connection security"></td>
+  </tr>
+  <tr>
+    <td><b>Organise in bulk.</b> Select with click, Shift-click, Ctrl+A or long-press. Move, favourite, download as ZIP or delete in one go.</td>
+    <td><b>Know your connection.</b> Settings shows the negotiated TLS version and key exchange, library statistics, integrity checks and key rotation.</td>
+  </tr>
+</table>
 
-### Executable Download (Windows)
-Download pre-built standalone binaries from the **[Releases](https://github.com/BrannonSD/CryptHaven/releases)** section (`CryptHaven-v0.3.3-alpha.exe`). To build the EXE locally, run `tools/build_windows.ps1`.
+<p align="center">
+  <img src="docs/screenshots/gallery-phone.jpg" alt="Gallery on a phone" width="24%">
+  <img src="docs/screenshots/drawer-phone.png" alt="Folders drawer on a phone" width="24%">
+  <img src="docs/screenshots/viewer-phone.jpg" alt="Viewer on a phone" width="24%">
+</p>
 
-### Running from Source
+### The desktop app
 
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/BrannonSD/CryptHaven.git
-   cd CryptHaven
-   ```
+<table>
+  <tr>
+    <td width="58%"><img src="docs/screenshots/launcher-desktop.png" alt="The vault picker"></td>
+    <td width="42%"><img src="docs/screenshots/running-desktop.png" alt="The CryptHaven is running window"></td>
+  </tr>
+  <tr>
+    <td><b>Vault picker.</b> Recent vaults with their status: ready, older format, not found, or not a vault yet. Keyboard friendly, follows the Windows light or dark theme, and sharp on high-DPI screens.</td>
+    <td><b>Running window.</b> The gallery link for this PC, the phone link with a Copy button, and the connection's security. Close it and CryptHaven keeps running in the tray.</td>
+  </tr>
+</table>
 
-2. **Install dependencies:**
-   ```bash
-   pip install -r requirements.txt
-   ```
-   Hybrid post-quantum key exchange needs Python 3.15+ with OpenSSL 3.5+. On older interpreters, the default mode runs with classical key exchange and says so, and strict mode refuses to start.
+### Highlights
 
-3. **Launch the server:**
-   ```bash
-   python crypthaven_server.py
-   ```
+| | |
+|---|---|
+| **Timeline grid** | Month headers, adjustable tile size, instant search, and filters for Photos, Videos and Live Photos. Thumbnails decrypt in view order, so the screen you are looking at fills first. |
+| **Viewer** | Swipe or use the arrow keys, pinch or scroll to zoom, double-tap to zoom in, swipe down to close, and a details panel. EXIF orientation is honoured. |
+| **Live Photos** | Upload the still and its `.MOV` together (as an iPhone exports them, e.g. `IMG_0042.HEIC` + `IMG_0042.MOV`) and they are paired into one Live Photo. Downloading one gives you both files. |
+| **Video** | A custom player with seek-by-drag, buffered range, volume, 0.5×–2× speed, loop, picture-in-picture and full screen. Double-tap either side seeks 10 s on touch screens. |
+| **Folders** | Nested folders with rename, move and delete (keep or remove the contents). The current folder expands in the sidebar, and subfolder chips sit above the grid. |
+| **Uploads** | Drag and drop or pick files. They are encrypted on your device, with per-file progress and batched index updates. |
+| **Maintenance** | Integrity scan, duplicate finder, migration of v1/v2 vaults, data-key rotation and password change. All of it runs in the browser. |
+| **Phone friendly** | Installable as a home-screen app, safe-area aware, with a drawer sidebar, long-press selection and touch gestures throughout. |
+| **Light and dark** | Follows the system theme, or pick one in Settings. |
 
-4. **Open in Web Browser:**
-   Navigate to `https://localhost:8443`. HTTP requests on port 8080 will automatically redirect to HTTPS.
+## How it works
 
----
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Your browser
+    participant S as CryptHaven on your PC
+    participant D as Vault folder (ciphertext only)
+    B->>S: GET /api/vault/public (salt and Argon2id parameters)
+    Note over B: material = Argon2id(password, salt)<br/>token = SHA-256("CryptHaven-auth-v1:" ‖ material)
+    B->>S: POST /login { token }
+    S->>D: compare SHA-256(token) with vault_auth.json
+    S-->>B: session cookie (HttpOnly, Secure, SameSite=Strict)
+    B->>S: GET key envelope, encrypted index, encrypted blobs
+    S->>D: read files, unchanged
+    S-->>B: ciphertext
+    Note over B: unwrap the data key, decrypt the index,<br/>thumbnails and media in memory
+```
 
-## ⬆️ Upgrading to v0.3.1
+The sign-in token proves you know the password, but it cannot decrypt anything. The key is derived from `material`, and the server never sees `material`. The vault format on disk is the same AES-256-GCM, context-bound v3 format that earlier versions wrote.
 
-CryptHaven v0.3.1 remains backward compatible with both older formats:
+## Security at a glance
 
-- **v1**: Fernet ciphertext with a PBKDF2-derived key.
-- **v2**: AES-256-GCM ciphertext without v3 context binding, using separate salt and wrapped-DEK files.
+| Protects against | How |
+|---|---|
+| Someone copying the vault folder or a backup | AES-256-GCM. The key is wrapped under an Argon2id-derived key (t=3, m=64 MiB, p=4). Each ciphertext is bound to its role and ID. |
+| A curious or compromised server **process** reading your library | It holds no password, key or plaintext. It stores and serves ciphertext only. |
+| Someone on your Wi-Fi recording traffic | TLS 1.3 with a hybrid post-quantum key exchange by default, and HSTS. |
+| Password guessing over the network | Argon2id runs in the browser for every attempt, and the server locks an IP out for 15 minutes after 5 failures. |
+| Web attacks | Strict CSP with no inline script, an origin check and CSRF token on every change, a Host allowlist against DNS rebinding, and SameSite=Strict cookies. |
+| Interrupted migrations and rewrites | Staged, journaled swaps with automatic rollback. Recovery bundles are kept for password changes and repairs. |
 
-After unlocking a v1 or v2 vault, open **Admin & Statistics** and select **Migrate Vault to Context-Bound v3**. Enter the existing master password when prompted. The migration preserves the v2 data-encryption key, creates a fresh authenticated key envelope, and re-encrypts the index, media, and thumbnails with v3 context binding.
+**Limits, stated plainly.**
 
-Migration is transactional: replacements are written into a staging directory, authenticated and compared with their plaintext, then committed through a recovery journal. An interruption before the new envelope commit rolls every live path back; an interruption after commit finishes cleanup on the next launch. Internal `.folder_placeholder` records are metadata and are correctly excluded from ciphertext preflight in v0.3.1. CryptHaven still refuses migration if real indexed ciphertext is missing or unindexed ciphertext cannot be assigned a safe context. Nothing is changed in that case.
+- The page and its JavaScript come from your PC. Someone who controls the PC could serve modified code that captures your password the next time you unlock. Keep the host PC trustworthy.
+- The server can see how many files you have, their encrypted sizes, and when they are accessed.
+- Server authentication is post-quantum (ML-DSA-65) only for browsers that support it; Edge 158 does. Others, such as Safari's engine, get the classical RSA-2048 certificate.
+- Anyone who can unlock the vault can save what they see. "Allow downloads" only shows or hides the download controls.
 
-### Vault integrity and repair
+See [SECURITY.md](SECURITY.md) and [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md).
 
-Before migrating a heavily hand-edited vault, open **Admin & Statistics → Vault Integrity & Repair**. The scan is read-only and reports structural discrepancies without decrypting payload content. Missing thumbnail references can be cleared so the gallery regenerates them. Missing media records require explicit selection and typed confirmation. Unindexed ciphertext can be quarantined outside the active `data` directory rather than deleted.
+## Quick start
 
-Every repair creates a timestamped `vault_recovery/integrity-*` bundle containing the encrypted pre-repair index and a manifest. When companion ciphertext would otherwise be removed, it is copied into that bundle first. Keep these recovery bundles until you have verified the repaired vault and completed an independent backup.
+### Windows app
 
-Keep an independent backup before any bulk cryptographic migration. Do not delete `vault_migration.json` or `.migration-*` entries manually if a migration is interrupted; restart CryptHaven and let recovery complete.
+1. Download `CryptHaven-v0.3.3-alpha.exe` from [Releases](https://github.com/BrannonSD/CryptHaven/releases) once it is published. You can also build it yourself, as described below.
+2. Run it. In the launcher, pick **New vault…** and choose an empty folder, or **Open folder…** for an existing vault. Recent vaults are listed with their status. Files already in a folder are never encrypted or imported; add photos by uploading them in the gallery.
+3. Your browser opens `https://127.0.0.1:8443`. Accept the self-signed certificate warning, or install and trust the certificate first.
+4. Choose a strong password. **It cannot be recovered.** CryptHaven has no reset mechanism by design.
+5. The **CryptHaven is running** window shows your phone link, for example `https://192.168.1.20:8443`, with a Copy button. The same link is under **Copy phone link** in the tray menu. Open it on your phone on the same Wi-Fi, then add it to your home screen.
 
-### Recent-vault cleanup
+Closing the window keeps CryptHaven running in the notification area. Use the tray icon to open the gallery, show the window again, back up to Google Drive, switch vaults or quit.
 
-Older one-file Windows builds could save PyInstaller extraction paths such as `%LOCALAPPDATA%\Temp\_MEI123456\vault` as recent vaults. v0.3.0 removes those entries automatically. A fresh GUI launch now starts with an empty recent list until a user selects a real folder; headless mode uses `%USERPROFILE%\Documents\CryptHaven Vault` unless `CRYPTHAVEN_VAULT_DIR` is set.
+> **Upgrading from v0.3.2 or earlier?** The first unlock after the upgrade must happen in a browser on the PC itself, at `https://127.0.0.1:8443`. That first unlock records the sign-in verifier, and the server only accepts this setup step from the PC. After that, any device on your network works as before. See [Upgrading](#upgrading) below.
 
-### Phone and Wi-Fi access
+### From source
 
-CryptHaven v0.3.1 enumerates RFC1918 Wi-Fi and Ethernet addresses instead of trusting the operating system's default route. This prevents VPN adapters such as Cloudflare WARP (`100.64.0.0/10`) from replacing the real LAN listener. Generated self-signed certificates are automatically rotated when their subject-alternative names no longer cover the active LAN addresses.
+```powershell
+git clone https://github.com/BrannonSD/CryptHaven.git
+cd CryptHaven
+pip install -r requirements.txt
+python crypthaven_server.py                 # GUI launcher
+python crypthaven_server.py --vault-dir D:\Photos\Vault --headless
+```
 
-Connect the phone to the same trusted Wi-Fi network and open the LAN URL shown by CryptHaven, normally `https://<computer-lan-ip>:8443`. A browser warning is expected for the self-signed certificate. Windows Firewall must allow the exact CryptHaven executable on the active network profile.
+Use Python 3.15+ with OpenSSL 3.5+ for post-quantum key exchange. On older interpreters the default mode falls back to classical key exchange and says so.
 
----
+## Using the gallery
 
-## ⚙️ Configuration & Flags
+| Where | Keys and gestures |
+|---|---|
+| Gallery | `/` search · `S` select mode · `Ctrl+A` select all · `U` upload · long-press to select on touch |
+| Viewer | `←` `→` previous/next · `Esc` close · `+` `−` `0` zoom · `F` favourite · `I` details · `D` download · `Delete` delete · swipe down to close |
+| Video | `Space`/`K` play/pause · `J` `L` ±10 s · `Shift+←` `Shift+→` ±5 s · `M` mute · `↑` `↓` volume · double-click for full screen · double-tap either side to seek on touch |
+| Live Photo | Plays on open · press and hold to play with sound · hover or tap the `LIVE` badge |
 
-Customize CryptHaven using launcher toggles, environment variables, or CLI flags:
+**Format support.** JPEG, PNG, GIF, WebP, AVIF and BMP display in any current browser that supports them. HEIC photos and HEVC videos from iPhones display in Safari. Other browsers show the stored preview frame if there is one. Otherwise they explain the problem and offer the original file for download when downloads are allowed.
 
-- **CLI Arguments**:
-  - `--vault-dir <path>`: Directly launch the specified vault directory.
-  - `--headless`: Run in headless mode without opening the GUI launcher window.
-  - `--tls-mode hybrid|strict|compat`: HTTPS key-exchange policy (default `hybrid`). See [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md).
-  - `--no-browser`: Do not open the default browser after the server starts.
-  - `--loopback-only`: Listen on `127.0.0.1` only, with no LAN listeners. Useful for local testing.
-- **Environment Variables**:
-  - `CRYPTHAVEN_TLS_MODE`: Same values as `--tls-mode`. If both are set and differ, CryptHaven refuses to start.
-  - `CRYPTHAVEN_PORT`: Custom HTTP port (default `8080`).
-  - `CRYPTHAVEN_HTTPS_PORT`: Custom HTTPS port (default `8443`).
-  - `CRYPTHAVEN_ALLOW_DOWNLOADS`: Set `true` to default-enable media downloads.
-  - `CRYPTHAVEN_ENABLE_SHUTDOWN`: Set `true` to enable remote PC shutdown action.
-  - `CRYPTHAVEN_MAX_UPLOAD_MB`: Maximum file upload size in MB (default `128`). Raising this also raises peak memory use because the current AES-GCM media path is not streaming.
+## Upgrading
 
----
+v0.3.3 keeps the on-disk vault format and reads v1 (Fernet) and v2 (AES-GCM) vaults. What changes:
 
-## 📄 License
+- **First unlock on the PC.** As described above, this creates `vault_auth.json`. It holds only a SHA-256 hash of the sign-in token, nothing that can decrypt the vault.
+- **Certificate moved.** The TLS certificate and key move out of the vault folder into `%APPDATA%\CryptHaven\tls`. The private key is encrypted, and its passphrase is protected with Windows DPAPI. On first run, an existing `vault_cert.pem` and `vault_key.pem` are imported and then removed from the vault folder.
+- **Legacy vaults.** v1 vaults open read-only, and v2 vaults open normally. **Settings → Maintenance → Migrate to v3** re-encrypts everything in the browser and commits the result through a journaled swap on the server.
+- **Locking.** Lock now signs out every device.
+- **Exports.** Downloading a selection builds the ZIP in the browser. The server cannot export plaintext.
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+Keep an independent backup before any migration.
 
----
-*Maintained by [BrannonSD](https://github.com/BrannonSD)*
+## Configuration
+
+| Flag / variable | Meaning |
+|---|---|
+| `--vault-dir <path>` / `CRYPTHAVEN_VAULT_DIR` | Open this vault directly. |
+| `--headless` | No launcher window. |
+| `--no-browser` | Don't open a browser on start. |
+| `--loopback-only` | Listen on `127.0.0.1` only, with no LAN listeners. |
+| `--tls-mode hybrid\|strict\|compat` / `CRYPTHAVEN_TLS_MODE` | Key-exchange policy (default `hybrid`). See [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md). |
+| `CRYPTHAVEN_PORT`, `CRYPTHAVEN_HTTPS_PORT` | Ports (defaults `8080` for the redirect, `8443` for HTTPS). |
+| `CRYPTHAVEN_ALLOW_DOWNLOADS=true` | Show download controls by default. This is a convenience switch, not a protection. |
+| `CRYPTHAVEN_MAX_UPLOAD_MB` | Largest upload, in MB (default `128`). Media is encrypted whole in browser memory. |
+| `CRYPTHAVEN_ALLOWED_HOSTS` | Extra host names to accept, comma separated. The default is localhost and the PC's LAN addresses. |
+| `CRYPTHAVEN_ENABLE_SHUTDOWN=true` | Allow the authenticated "shut down this PC" action. |
+| `CRYPTHAVEN_TLS_DIR` | Use a different folder for the TLS certificate store. |
+
+CryptHaven is built for a trusted home network. Do not expose it directly to the internet.
+
+## Building and testing
+
+```powershell
+pwsh tools/build_windows.ps1          # pinned Python 3.15.2 + OpenSSL 3.5 toolchain → dist\*.exe + .sha256
+python -m unittest test_security test_tls_policy test_hardening test_zero_knowledge test_browser_crypto
+python tools/make_test_vault.py --out D:\scratch\test-vault --profile vault01   # synthetic vault, 1,550 items
+python tools/e2e_smoke.py --base-url https://127.0.0.1:8443 --password ... --out shots --browser both
+```
+
+- The unit suites cover TLS policy, hardening, the zero-knowledge API, and byte-for-byte compatibility between the browser engine and the Python reference implementation in both directions.
+- The end-to-end script drives Edge and WebKit through sign-in, browsing, the viewer, the player, Live Photos, uploads, folders, settings and lock. It fails if the password or any plaintext media ever appears on the wire.
+- Test only against synthetic vaults.
+
+## Credits
+
+- Argon2id in the browser: [hash-wasm](https://github.com/Daninet/hash-wasm) 4.12.0, MIT. It is bundled unmodified; see `third_party/hash-wasm`.
+- Sample photos in `sample_media` are used for demos and screenshots.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+<p align="center"><sub>Made by <a href="https://github.com/BrannonSD">BrannonSD</a></sub></p>

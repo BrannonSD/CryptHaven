@@ -4,6 +4,7 @@ All filesystem tests use temporary vaults. No repository or user vault data is r
 """
 
 import base64
+import hashlib
 import json
 import http.client
 import os
@@ -18,11 +19,18 @@ import unittest
 import urllib.parse
 from unittest import mock
 
+# Keep the per-user TLS key store out of the real profile during tests.
+os.environ.setdefault("CRYPTHAVEN_TLS_DIR", tempfile.mkdtemp(prefix="crypthaven_test_tls_store_"))
+
 from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import crypthaven_server as cs
+
+# These tests edit vault files directly right after unlocking; run the
+# unlock-time header scan inline so it never holds a file they touch.
+cs.VAULT_SCAN_IN_BACKGROUND = False
 
 
 PASSWORD = "Correct Horse Battery Staple!"
@@ -34,10 +42,13 @@ class TemporaryVaultTestCase(unittest.TestCase):
         cs.lock_vault()
         self.temp_dir = tempfile.mkdtemp(prefix="crypthaven_security_test_")
         cs.set_vault_folder(self.temp_dir)
+        self.tls_dir = tempfile.mkdtemp(prefix="crypthaven_security_tls_")
+        cs.configure_tls_store(self.tls_dir)
 
     def tearDown(self):
         cs.lock_vault()
         shutil.rmtree(self.temp_dir, ignore_errors=True)
+        shutil.rmtree(self.tls_dir, ignore_errors=True)
 
     def initialize(self, password=PASSWORD):
         success, message = cs.load_vault(password, allow_initialize=True)
@@ -173,7 +184,7 @@ class VaultHistoryTests(unittest.TestCase):
             real_vault = os.path.join(appdata, "Real Vault")
             os.makedirs(real_vault)
             stale_vault = os.path.join(appdata, "Local", "Temp", "_MEI123456", "vault")
-            with mock.patch.dict(os.environ, {"APPDATA": appdata}, clear=False):
+            with mock.patch.dict(os.environ, {"APPDATA": appdata, "XDG_CONFIG_HOME": appdata}, clear=False):
                 config_path = cs.get_config_path()
                 with open(config_path, "w", encoding="utf-8") as config_file:
                     json.dump({"recent_vaults": [stale_vault, real_vault, real_vault]}, config_file)
@@ -384,7 +395,7 @@ class MigrationTests(TemporaryVaultTestCase):
         cs.lock_vault()
         self.assertTrue(cs.load_vault(PASSWORD)[0])
 
-    def test_v2_migration_reencrypts_every_payload_and_preserves_dek(self):
+    def test_v2_migration_reencrypts_every_payload_and_rotates_dek(self):
         item, plaintext, thumbnail, original_dek = self.create_v2_vault()
         self.assertEqual(cs.active_vault_format_version(), 2)
 
@@ -392,7 +403,9 @@ class MigrationTests(TemporaryVaultTestCase):
 
         self.assertEqual(migrated, 1)
         self.assertEqual(cs.active_vault_format_version(), 3)
-        self.assertEqual(cs.ACTIVE_DEK, original_dek)
+        # A fresh data key means no pre-migration ciphertext can be replayed later.
+        self.assertNotEqual(cs.ACTIVE_DEK, original_dek)
+        self.assertEqual(len(cs.ACTIVE_DEK), cs.DEK_SIZE)
         self.assertEqual(cs.vault_metadata_state(self.temp_dir), "v3")
         self.assertFalse(os.path.exists(cs.SALT_PATH))
         self.assertFalse(os.path.exists(cs.DEK_PATH))
@@ -506,7 +519,7 @@ class MigrationTests(TemporaryVaultTestCase):
         self.assertEqual(cs.active_vault_format_version(), 2)
 
         self.assertEqual(cs.migrate_vault_to_v3(NEW_PASSWORD), 1)
-        self.assertEqual(cs.ACTIVE_DEK, original_dek)
+        self.assertNotEqual(cs.ACTIVE_DEK, original_dek)
         self.assertEqual(cs.active_vault_format_version(), 3)
         cs.lock_vault()
         self.assertTrue(cs.load_vault(NEW_PASSWORD)[0])
@@ -676,7 +689,7 @@ class HTTPIntegrationTests(TemporaryVaultTestCase):
         self.assertTrue(cs.generate_self_signed_ssl_certificate())
         tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
-        tls_context.load_cert_chain(cs.CERT_PATH, cs.KEY_PATH)
+        tls_context.load_cert_chain(cs.CERT_PATH, cs.KEY_PATH, password=cs.tls_key_passphrase())
         self.server = cs.ThreadedHTTPServer(('127.0.0.1', 0), cs.VaultGalleryHandler)
         self.server.socket = tls_context.wrap_socket(self.server.socket, server_side=True)
         self.port = self.server.server_address[1]
@@ -704,10 +717,19 @@ class HTTPIntegrationTests(TemporaryVaultTestCase):
         return result
 
     def test_login_csrf_authenticated_api_logout_and_size_limit(self):
-        login_body = urllib.parse.urlencode({'password': PASSWORD})
+        # The server never sees the password: the client proves knowledge with a
+        # one-way token derived from the Argon2id output.
+        self.initialize()
+        with open(cs.KEY_ENVELOPE_PATH, 'r', encoding='utf-8') as envelope_file:
+            salt = base64.b64decode(json.load(envelope_file)['salt'])
+        material = cs.derive_kek(PASSWORD, salt)
+        token = hashlib.sha256(cs.AUTH_TOKEN_DOMAIN + material).hexdigest()
+        cs.write_auth_record(hashlib.sha256(bytes.fromhex(token)).hexdigest())
+        cs.lock_vault()  # the server process holds no key for the rest of the test
+
         status, headers, _ = self.request(
-            'POST', '/login', login_body,
-            {'Content-Type': 'application/x-www-form-urlencoded', 'Accept': 'application/json'}
+            'POST', '/login', json.dumps({'token': token}),
+            {'Content-Type': 'application/json', 'Accept': 'application/json'}
         )
         self.assertEqual(status, 200)
         cookie_values = [value for name, value in headers if name.lower() == 'set-cookie']
@@ -716,43 +738,26 @@ class HTTPIntegrationTests(TemporaryVaultTestCase):
         csrf_token = csrf_cookie.split('=', 1)[1]
         cookie_header = f'{auth_cookie}; {csrf_cookie}'
 
-        status, _, _ = self.request('GET', '/api/folders', headers={'Cookie': cookie_header})
+        status, _, payload = self.request('GET', '/api/vault/inventory', headers={'Cookie': cookie_header})
         self.assertEqual(status, 200)
-
-        status, _, payload = self.request(
-            'GET', '/api/admin/integrity', headers={'Cookie': cookie_header}
-        )
-        self.assertEqual(status, 200)
-        self.assertTrue(json.loads(payload)["healthy"])
+        self.assertEqual(json.loads(payload)['unexpected'], [])
 
         orphan_id = "enc_http_orphan.enc"
-        cs.atomic_write(cs.safe_vault_path(orphan_id), b"synthetic orphan")
-        repair_body = json.dumps({
-            "action": "quarantine_unindexed", "enc_ids": [orphan_id]
-        })
+        cs.atomic_write(cs.safe_vault_path(orphan_id), b"" + b"synthetic orphan ciphertext!!!")
         status, _, payload = self.request(
-            'POST', '/api/admin/integrity/repair', repair_body,
-            {
-                'Cookie': cookie_header,
-                'X-CSRF-Token': csrf_token,
-                'Content-Type': 'application/json',
-            },
+            'POST', '/api/vault/quarantine', json.dumps({"ids": [orphan_id]}),
+            {'Cookie': cookie_header, 'X-CSRF-Token': csrf_token, 'Content-Type': 'application/json'},
         )
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(payload)["affected_count"], 1)
+        self.assertEqual(json.loads(payload)["count"], 1)
         self.assertFalse(os.path.exists(cs.safe_vault_path(orphan_id)))
 
-        status, _, _ = self.request(
-            'POST', '/api/admin/cloud_backup', headers={'Cookie': cookie_header}
-        )
+        status, _, _ = self.request('POST', '/api/admin/cloud_backup', headers={'Cookie': cookie_header})
         self.assertEqual(status, 403)
 
-        status, _, _ = self.request(
-            'POST', '/logout',
-            headers={'Cookie': cookie_header, 'X-CSRF-Token': csrf_token}
-        )
+        status, _, _ = self.request('POST', '/logout', headers={'Cookie': cookie_header, 'X-CSRF-Token': csrf_token})
         self.assertEqual(status, 200)
-        status, _, _ = self.request('GET', '/api/folders', headers={'Cookie': cookie_header})
+        status, _, _ = self.request('GET', '/api/vault/inventory', headers={'Cookie': cookie_header})
         self.assertEqual(status, 401)
 
         status, _, _ = self.request(
@@ -760,6 +765,7 @@ class HTTPIntegrationTests(TemporaryVaultTestCase):
             {'Content-Length': str(cs.MAX_LOGIN_BODY_BYTES + 1), 'Accept': 'application/json'}
         )
         self.assertEqual(status, 413)
+        self.assertIsNone(cs.ACTIVE_DEK)
 
     def test_http_redirect_does_not_reflect_untrusted_host(self):
         redirect_server = cs.ThreadedHTTPServer(('127.0.0.1', 0), cs.HTTPRedirectHandler)
