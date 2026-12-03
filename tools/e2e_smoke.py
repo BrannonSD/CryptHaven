@@ -312,7 +312,15 @@ def live_photos(s):
         box = page.locator(".viewer .stage").bounding_box()
         page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
         page.mouse.down()
-        page.wait_for_timeout(700)
+        # After the hold delay the clip seeks back to 0 and starts with sound. The
+        # first unmuted start can take most of a second in headless Edge, so wait
+        # (up to 3 s) for this playback to advance instead of sampling at a fixed
+        # moment. Before the hold the clip rests at its end, so require the
+        # playing state too, not just currentTime.
+        try:
+            page.wait_for_function("""() => { const b = document.querySelector('.viewer .slide[data-active="true"] .media-box'); const v = b && b.querySelector('video.live-motion'); return v && b.classList.contains('live-playing') && !v.paused && v.currentTime > 0.1; }""", timeout=3000)
+        except PlaywrightError:
+            pass  # reported by the assertion below
         playing = page.evaluate("""() => { const b = document.querySelector('.viewer .slide[data-active="true"] .media-box'); const v = b.querySelector('video.live-motion'); return { playing: b.classList.contains('live-playing'), muted: v.muted, t: v.currentTime }; }""")
         s.shot("08b-live-hold")
         page.mouse.up()
