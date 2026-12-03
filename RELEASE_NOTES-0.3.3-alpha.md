@@ -12,7 +12,7 @@ CryptHaven 0.3.3-alpha (release candidate) is a major update. The gallery is reb
 - A "CryptHaven is running" window with your phone link and a Copy button.
 - A clean tray menu.
 
-**Post-quantum transport.** HTTPS prefers TLS 1.3 hybrid `X25519MLKEM768`. `--tls-mode strict` requires it, and `--tls-mode compat` admits TLS 1.2 devices. The certificate is RSA-2048, so server authentication is still classical.
+**Post-quantum transport.** HTTPS prefers TLS 1.3 hybrid `X25519MLKEM768`. `--tls-mode strict` requires it, and `--tls-mode compat` admits TLS 1.2 devices. Browsers that support ML-DSA (Edge 158 does) are also shown an ML-DSA-65 certificate, which makes the connection post-quantum end to end. Others, such as Safari's engine, get the classical RSA-2048 certificate.
 
 **Hardening.**
 - Handshakes run per connection with timeouts, and connections are capped.

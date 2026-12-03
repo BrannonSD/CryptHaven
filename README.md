@@ -30,7 +30,7 @@ Most "private" galleries encrypt your files on disk, then decrypt them on the se
 - **The server never holds a key.** The key that unlocks your library is unwrapped inside the browser, as a non-extractable WebCrypto key. A static test in the suite fails if the request handler can even reference decryption code.
 - **Decrypted photos never cross the network.** The PC serves encrypted blobs. Thumbnails, photos, videos and the file index are decrypted in your browser's memory, and dropped when you lock or close the tab.
 - **Uploads are encrypted before they leave your phone.** New photos are encrypted in the browser and stored as written.
-- **Post-quantum transport on top.** HTTPS prefers the hybrid `X25519MLKEM768` key exchange, so recorded LAN traffic stays protected against a future quantum computer.
+- **Post-quantum transport on top.** HTTPS prefers the hybrid `X25519MLKEM768` key exchange, and browsers that support ML-DSA (Edge 158 does) are also shown an ML-DSA-65 certificate. That makes the whole connection post-quantum.
 
 Read the full design and its limits in **[docs/ZERO_KNOWLEDGE.md](docs/ZERO_KNOWLEDGE.md)**.
 
@@ -124,7 +124,7 @@ The sign-in token proves you know the password, but it cannot decrypt anything. 
 
 - The page and its JavaScript come from your PC. Someone who controls the PC could serve modified code that captures your password the next time you unlock. Keep the host PC trustworthy.
 - The server can see how many files you have, their encrypted sizes, and when they are accessed.
-- The self-signed certificate is RSA-2048, so server authentication is classical, not post-quantum.
+- Server authentication is post-quantum (ML-DSA-65) only for browsers that support it; Edge 158 does. Others, such as Safari's engine, get the classical RSA-2048 certificate.
 - Anyone who can unlock the vault can save what they see. "Allow downloads" only shows or hides the download controls.
 
 See [SECURITY.md](SECURITY.md) and [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md).

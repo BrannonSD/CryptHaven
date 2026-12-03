@@ -658,3 +658,4 @@ body.locked .shell, body.locked .selbar, body.locked .uploads { display: none !i
 .viewer .viewer-note { position: absolute; left: 50%; bottom: calc(24px + var(--safe-bottom)); transform: translateX(-50%); padding: 6px 12px; border-radius: 999px; background: rgba(15, 18, 24, 0.7); color: rgba(255, 255, 255, 0.85); font-size: 12px; white-space: nowrap; pointer-events: none; backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); }
 .viewer.idle .viewer-note { opacity: 0; transition: opacity 0.25s; }
 .viewer .media-box.has-live, .viewer .media-box.has-live img { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+.kv dd.muted { color: var(--text-3); font-size: 12.5px; }

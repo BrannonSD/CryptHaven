@@ -5,7 +5,7 @@ This page covers the HTTPS listener from v0.3.3-alpha onward. Vault encryption a
 ## Summary
 
 - **Key exchange:** TLS 1.3 with the hybrid group `X25519MLKEM768` (X25519 combined with ML-KEM-768) is preferred by default. A recorded session stays confidential as long as either X25519 or ML-KEM-768 holds, which is the protection against "harvest now, decrypt later".
-- **Authentication is still classical.** The generated server certificate is RSA-2048, signed with SHA-256, and the server proves possession of that RSA key during the handshake. CryptHaven does **not** provide post-quantum authentication. Trusting or verifying the certificate is still what stops an active impersonator on your LAN.
+- **Authentication is post-quantum where the client supports it.** CryptHaven holds two self-signed certificates and OpenSSL picks one per connection from the signature algorithms the client offers. Clients that offer ML-DSA get an **ML-DSA-65** (FIPS 204) certificate; Edge 158 does, so its connections are post-quantum end to end. Clients that don't get the **RSA-2048** certificate, among them Playwright's WebKit build (the engine Safari uses) and Windows Schannel. Trusting or verifying the certificate is still what stops an active impersonator on your LAN. See [Post-quantum certificate](#post-quantum-certificate-ml-dsa-65).
 - **Implementation:** CryptHaven calls Python's `ssl` module, which is backed by OpenSSL. It implements no cryptography itself. Hybrid groups need Python 3.15+ (for `SSLContext.set_groups()` and `SSLSocket.group()`) and OpenSSL 3.5+. The Windows release EXE bundles python.org Python 3.15.2 with OpenSSL 3.5.9.
 
 ## Modes
@@ -29,6 +29,7 @@ Before any HTTPS socket is bound, CryptHaven runs four in-memory handshakes agai
 - a hybrid-capable client that leads with an X25519 key share
 - a classical-only TLS 1.3 client
 - a TLS 1.2-only client
+- with the ML-DSA certificate loaded: a client that offers only classical signatures (it must get the RSA certificate) and one that offers `mldsa65` (it must get the ML-DSA certificate)
 
 Each probe must be accepted or rejected as the mode requires, and hybrid probes must negotiate `X25519MLKEM768`. If any result differs, HTTPS does not start.
 
@@ -50,11 +51,23 @@ The packaged EXE also accepts `--self-test --self-test-report <file.json>`. This
   "key_exchange_group": "X25519MLKEM768",
   "hybrid_post_quantum_key_exchange": true,
   "server_tls_mode": "hybrid",
-  "server_policy": "mode=hybrid, TLSv1.3+, prefers X25519MLKEM768, classical TLS 1.3 fallback allowed; self-check passed (OpenSSL 3.5.9 29 Sep 2026)",
-  "certificate": "RSA-2048 / SHA-256 self-signed (classical authentication, not post-quantum)",
-  "post_quantum_authentication": false
+  "server_signature": "mldsa65",
+  "server_policy": "mode=hybrid, TLSv1.3+, prefers X25519MLKEM768, classical TLS 1.3 fallback allowed; ML-DSA-65 certificate for clients that support it, RSA-2048 otherwise; self-check passed (OpenSSL 3.5.9 29 Sep 2026)",
+  "certificate": "ML-DSA-65 self-signed (post-quantum authentication)",
+  "post_quantum_authentication": true,
+  "server_offers_post_quantum_certificate": true
 }
 ```
+
+That is what Edge 158 receives. A client without ML-DSA support sees `"server_signature": "rsa_pss_rsae_sha256"`, `"post_quantum_authentication": false` and the RSA-2048 certificate description. The gallery shows the same under **Settings → Overview → This connection**.
+
+## Post-quantum certificate (ML-DSA-65)
+
+- **Two certificates, chosen per connection.** The TLS store holds an RSA-2048 certificate and an ML-DSA-65 certificate. Both cover `localhost`, `127.0.0.1` and every LAN address. Both private keys are PKCS#8-encrypted under the same DPAPI-protected passphrase. OpenSSL serves ML-DSA-65 to clients whose `signature_algorithms` include `mldsa65`, and RSA to everyone else, so no client loses access.
+- **Verified on 2026-12-03** against this build: Edge 158 → `mldsa65`; Python 3.15 / OpenSSL 3.5.9 default client → `mldsa65`; Playwright WebKit and a classical-signature client → `rsa_pss_rsae_sha256`. A physical iPhone was not tested.
+- **Trusting it.** A client that verifies certificates and supports ML-DSA is served the ML-DSA certificate, so trusting only `server_cert.pem` is no longer enough for it. Trust `trust_bundle.pem`, which holds both certificates. Browsers that warn about the self-signed certificate keep working as before.
+- **Turning it off.** Set `CRYPTHAVEN_PQ_CERT=off` to serve only the RSA certificate. The ML-DSA files are then removed from the store.
+- **Requirements.** Python 3.15's `SSLContext.set_server_sigalgs()`, OpenSSL 3.5+ (ML-DSA in TLS 1.3), and `cryptography` with ML-DSA support. When any is missing, CryptHaven serves RSA only and reports why in `server_policy`.
 
 ### iPhone Safari quick check
 
@@ -72,11 +85,12 @@ The packaged EXE also accepts `--self-test --self-test-report <file.json>`. This
 
   ```python
   import os, ssl, socket
-  # Since v0.3.3 the certificate lives in %APPDATA%\CryptHaven\tls, not in the vault folder.
-  cert = os.path.join(os.environ["APPDATA"], "CryptHaven", "tls", "server_cert.pem")
-  ctx = ssl.create_default_context(cafile=cert)
+  # Since v0.3.3 the certificates live in %APPDATA%\CryptHaven\tls, not in the vault folder.
+  # Trust the bundle: an OpenSSL 3.5 client is served the ML-DSA-65 certificate.
+  bundle = os.path.join(os.environ["APPDATA"], "CryptHaven", "tls", "trust_bundle.pem")
+  ctx = ssl.create_default_context(cafile=bundle)
   with ctx.wrap_socket(socket.create_connection(("127.0.0.1", 8443)), server_hostname="127.0.0.1") as s:
-      print(s.version(), s.group())
+      print(s.version(), s.group(), s.server_sigalg())   # TLSv1.3 X25519MLKEM768 mldsa65
   ```
 
 - **OpenSSL 3.5+ CLI:**
@@ -87,7 +101,7 @@ The packaged EXE also accepts `--self-test --self-test-report <file.json>`. This
 
 ## What still uses classical cryptography
 
-- **Server authentication:** the RSA-2048 certificate (SHA-256 signature) and the RSA handshake signature.
+- **Server authentication for clients without ML-DSA:** the RSA-2048 certificate (SHA-256 signature) and the RSA handshake signature. Clients that offer ML-DSA (Edge 158 verified) are authenticated with ML-DSA-65 instead.
 - **The X25519 half of the hybrid.** This is by design.
 - **Fallback key exchange:** X25519, P-256 and P-384 in `hybrid` and `compat` modes, plus TLS 1.2 ECDHE in `compat`.
 - **The port 8080 listener:** plain HTTP that only redirects to HTTPS and serves no vault data. HSTS then keeps browsers on HTTPS.

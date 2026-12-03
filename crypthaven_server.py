@@ -16,6 +16,7 @@ import ssl
 import socket
 import subprocess
 import argparse
+import importlib
 import ipaddress
 import tempfile
 import re
@@ -24,7 +25,6 @@ from collections import defaultdict, OrderedDict
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from PIL import Image, ImageDraw, ImageOps
 import pillow_heif
-import pystray
 
 from cryptography import x509
 from cryptography.x509.oid import NameOID
@@ -540,6 +540,7 @@ SERVER_HTTPS_LISTENERS = []
 def configure_tls_store(directory: str | None = None):
     """Select the per-user directory that holds the server certificate and key."""
     global TLS_STORE_DIR, CERT_PATH, KEY_PATH, KEY_SECRET_PATH, _TLS_KEY_PASSPHRASE
+    global PQ_CERT_PATH, PQ_KEY_PATH, TRUST_BUNDLE_PATH
     if directory is None:
         override = os.environ.get('CRYPTHAVEN_TLS_DIR')
         directory = os.path.abspath(override) if override else os.path.join(
@@ -550,7 +551,34 @@ def configure_tls_store(directory: str | None = None):
     CERT_PATH = os.path.join(directory, "server_cert.pem")
     KEY_PATH = os.path.join(directory, "server_key.pem")
     KEY_SECRET_PATH = os.path.join(directory, "server_key.secret")
+    # Second, post-quantum (ML-DSA-65) certificate for clients that can verify it.
+    PQ_CERT_PATH = os.path.join(directory, "server_cert_mldsa65.pem")
+    PQ_KEY_PATH = os.path.join(directory, "server_key_mldsa65.pem")
+    # Both certificates: what a client should trust to verify either one.
+    TRUST_BUNDLE_PATH = os.path.join(directory, "trust_bundle.pem")
     _TLS_KEY_PASSPHRASE = None
+
+
+PQ_CERT_PATH = PQ_KEY_PATH = TRUST_BUNDLE_PATH = None
+PQ_SIGNATURE_SCHEME = "mldsa65"
+PQ_CERT_ENV = "CRYPTHAVEN_PQ_CERT"
+
+
+def pq_auth_support() -> tuple[bool, str]:
+    """Can this runtime serve an ML-DSA-65 certificate? (False, reason) if not or disabled."""
+    if os.environ.get(PQ_CERT_ENV, "").strip().lower() in {"0", "off", "false", "no"}:
+        return False, f"disabled by {PQ_CERT_ENV}"
+    try:
+        importlib.import_module("cryptography.hazmat.primitives.asymmetric.mldsa")
+    except ImportError:
+        return False, "the cryptography package has no ML-DSA support"
+    if not hasattr(ssl.SSLContext, "set_server_sigalgs"):
+        return False, f"Python {sys.version.split()[0]} cannot select TLS signature algorithms"
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).set_server_sigalgs(PQ_SIGNATURE_SCHEME)
+    except (ssl.SSLError, ValueError):
+        return False, f"{ssl.OPENSSL_VERSION} has no ML-DSA TLS signatures (OpenSSL 3.5+ is required)"
+    return True, ""
 
 
 _TLS_KEY_PASSPHRASE = None
@@ -621,8 +649,8 @@ def tls_key_passphrase(create: bool = True) -> bytes | None:
     passphrase = base64.urlsafe_b64encode(secrets.token_bytes(32))
     stored = _dpapi(passphrase, protect=True) if sys.platform == 'win32' else passphrase
     atomic_write(KEY_SECRET_PATH, stored, mode=0o600)
-    for stale in (CERT_PATH, KEY_PATH):
-        if os.path.exists(stale):
+    for stale in (CERT_PATH, KEY_PATH, PQ_CERT_PATH, PQ_KEY_PATH, TRUST_BUNDLE_PATH):
+        if stale and os.path.exists(stale):
             os.remove(stale)
     _TLS_KEY_PASSPHRASE = passphrase
     return passphrase
@@ -653,17 +681,18 @@ def _certificate_pair_covers_listeners(cert_bytes: bytes, key_bytes: bytes, key_
         return False
 
 
-def tls_certificate_is_current() -> bool:
-    """Validate that the stored certificate/encrypted key cover every active LAN listener."""
+def tls_certificate_is_current(cert_path=None, key_path=None) -> bool:
+    """Validate that a stored certificate/encrypted key covers every active LAN listener."""
     if not TLS_STORE_DIR:
         configure_tls_store()
-    if not (os.path.isfile(CERT_PATH) and os.path.isfile(KEY_PATH)):
+    cert_path, key_path = cert_path or CERT_PATH, key_path or KEY_PATH
+    if not (os.path.isfile(cert_path) and os.path.isfile(key_path)):
         return False
     passphrase = tls_key_passphrase(create=False)
     if passphrase is None:
         return False
     try:
-        with open(CERT_PATH, 'rb') as cert_file, open(KEY_PATH, 'rb') as key_file:
+        with open(cert_path, 'rb') as cert_file, open(key_path, 'rb') as key_file:
             return _certificate_pair_covers_listeners(cert_file.read(), key_file.read(), passphrase)
     except OSError:
         return False
@@ -700,9 +729,18 @@ def _remove_legacy_vault_certificate():
                 print(f"TLS cleanup notice: could not remove {os.path.basename(legacy)}: {exc}")
 
 
-def build_self_signed_certificate_pair(common_name: str, lan_ips, key_password: bytes | None = None) -> tuple[bytes, bytes]:
-    """Return (private_key_pem, certificate_pem) for a 2048-bit RSA self-signed TLS certificate."""
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+def build_self_signed_certificate_pair(common_name: str, lan_ips, key_password: bytes | None = None,
+                                       algorithm: str = "rsa2048") -> tuple[bytes, bytes]:
+    """Return (private_key_pem, certificate_pem) for a self-signed TLS certificate.
+
+    algorithm "rsa2048" (classical, what browsers accept) or "mldsa65"
+    (FIPS 204 ML-DSA-65, post-quantum; served only to clients that offer it).
+    """
+    if algorithm == "mldsa65":
+        from cryptography.hazmat.primitives.asymmetric import mldsa
+        key, signature_hash = mldsa.MLDSA65PrivateKey.generate(), None
+    else:
+        key, signature_hash = rsa.generate_private_key(public_exponent=65537, key_size=2048), hashes.SHA256()
     subject = issuer = x509.Name([
         x509.NameAttribute(NameOID.COUNTRY_NAME, "US"),
         x509.NameAttribute(NameOID.ORGANIZATION_NAME, "CryptHaven TLS"),
@@ -728,7 +766,7 @@ def build_self_signed_certificate_pair(common_name: str, lan_ips, key_password: 
             *[x509.IPAddress(ipaddress.ip_address(address)) for address in lan_ips],
         ]),
         critical=False,
-    ).sign(key, hashes.SHA256())
+    ).sign(key, signature_hash)
 
     private_key_bytes = key.private_bytes(
         encoding=serialization.Encoding.PEM,
@@ -749,6 +787,7 @@ def generate_self_signed_ssl_certificate():
         configure_tls_store()
     if tls_certificate_is_current() or (_import_legacy_vault_certificate() and tls_certificate_is_current()):
         _remove_legacy_vault_certificate()
+        ensure_pq_certificate()
         return True
 
     try:
@@ -760,10 +799,45 @@ def generate_self_signed_ssl_certificate():
 
         _remove_legacy_vault_certificate()
         print("🔒 Auto-generated 2048-bit RSA Self-Signed TLS Certificate & Key.")
+        ensure_pq_certificate()
         return True
     except Exception as e:
         print(f"SSL Generation Warning: {e}")
         return False
+
+
+def ensure_pq_certificate() -> bool:
+    """Keep an ML-DSA-65 certificate beside the classical one (optional; never blocks HTTPS)."""
+    supported, reason = pq_auth_support()
+    if not supported:
+        for stale in (PQ_CERT_PATH, PQ_KEY_PATH):
+            if stale and os.path.exists(stale) and reason.startswith("disabled"):
+                os.remove(stale)
+        write_trust_bundle()
+        return False
+    try:
+        if not tls_certificate_is_current(PQ_CERT_PATH, PQ_KEY_PATH):
+            private_key_bytes, certificate_bytes = build_self_signed_certificate_pair(
+                LOCAL_IP, LAN_IPS, key_password=tls_key_passphrase(), algorithm="mldsa65")
+            atomic_write(PQ_KEY_PATH, private_key_bytes, mode=0o600)
+            atomic_write(PQ_CERT_PATH, certificate_bytes, mode=0o644)
+            print("🔒 Auto-generated ML-DSA-65 (post-quantum) self-signed TLS certificate.")
+        write_trust_bundle()
+        return True
+    except Exception as exc:
+        print(f"Post-quantum certificate notice: {exc}; serving the classical certificate only.")
+        return False
+
+
+def write_trust_bundle():
+    """Both public certificates, for clients that pin or install CryptHaven's certificates."""
+    parts = []
+    for path in (CERT_PATH, PQ_CERT_PATH):
+        if path and os.path.isfile(path):
+            with open(path, 'rb') as handle:
+                parts.append(handle.read().strip() + b"\n")
+    if parts:
+        atomic_write(TRUST_BUNDLE_PATH, b"".join(parts), mode=0o644)
 
 
 # ── Transport Security: TLS key-exchange policy ────────────────────────────
@@ -836,8 +910,14 @@ def tls_runtime_hybrid_support() -> tuple[bool, str]:
     return True, ""
 
 
-def build_server_tls_context(mode: str, certfile: str, keyfile: str, key_password=None) -> ssl.SSLContext:
-    """Create the HTTPS server context for one TLS mode, or raise TLSPolicyError."""
+def build_server_tls_context(mode: str, certfile: str, keyfile: str, key_password=None,
+                             pq_chain: tuple[str, str] | None = None) -> ssl.SSLContext:
+    """Create the HTTPS server context for one TLS mode, or raise TLSPolicyError.
+
+    pq_chain adds an ML-DSA-65 certificate. OpenSSL then picks the certificate
+    per connection from the signature algorithms the client offers: ML-DSA for
+    clients that support it, the classical certificate for everyone else.
+    """
     if mode not in TLS_MODES:
         raise TLSPolicyError(f"Unknown TLS mode {mode!r}.")
     hybrid_supported, reason = tls_runtime_hybrid_support()
@@ -854,6 +934,8 @@ def build_server_tls_context(mode: str, certfile: str, keyfile: str, key_passwor
     if hybrid_supported:
         ctx.set_groups(TLS_GROUP_POLICY[mode])
     ctx.load_cert_chain(certfile=certfile, keyfile=keyfile, password=key_password)
+    if pq_chain:
+        ctx.load_cert_chain(certfile=pq_chain[0], keyfile=pq_chain[1], password=key_password)
     return ctx
 
 
@@ -883,20 +965,29 @@ def _tls_memory_handshake(server_ctx: ssl.SSLContext, client_ctx: ssl.SSLContext
     raise ssl.SSLError("TLS self-check handshake did not complete")
 
 
-def _tls_probe_client_context(certificate_pem: str, groups: str, maximum_version=None) -> ssl.SSLContext:
-    """A certificate-validating client that trusts only the server's own certificate."""
+def _tls_probe_client_context(certificate_pem: str, groups: str, maximum_version=None, sigalgs=None) -> ssl.SSLContext:
+    """A certificate-validating client that trusts only the server's own certificate(s)."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.load_verify_locations(cadata=certificate_pem)
     ctx.set_groups(groups)
+    if sigalgs:
+        ctx.set_server_sigalgs(sigalgs)
     if maximum_version is not None:
         ctx.maximum_version = maximum_version
     return ctx
+
+
+# Signature schemes a browser offers today (no ML-DSA): used to prove the
+# classical certificate is still what browsers get once ML-DSA is loaded.
+TLS_CLASSICAL_SIGALGS = "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384"
 
 
 def describe_certificate(certificate_pem: bytes) -> str:
     """Summarize the authentication algorithm actually used by the server certificate."""
     certificate = x509.load_pem_x509_certificate(certificate_pem)
     public_key = certificate.public_key()
+    if type(public_key).__name__.startswith("MLDSA"):
+        return f"{certificate.signature_algorithm_oid._name} self-signed (post-quantum authentication)"
     if isinstance(public_key, rsa.RSAPublicKey):
         key_label = f"RSA-{public_key.key_size}"
     else:
@@ -908,7 +999,7 @@ def describe_certificate(certificate_pem: bytes) -> str:
     return f"{key_label} / {hash_label} self-signed (classical authentication, not post-quantum)"
 
 
-def verify_tls_policy(server_ctx: ssl.SSLContext, mode: str, certificate_pem: str) -> dict:
+def verify_tls_policy(server_ctx: ssl.SSLContext, mode: str, certificate_pem: str, pq_auth: bool = False) -> dict:
     """Prove the live server context's key-exchange policy with real in-memory handshakes.
 
     The probes run against the exact context object that wraps the listeners, in
@@ -936,15 +1027,25 @@ def verify_tls_policy(server_ctx: ssl.SSLContext, mode: str, certificate_pem: st
         "classical_only_tls13_client": (TLS_CLASSICAL_PROBE_GROUPS, None, mode != TLS_MODE_STRICT, None),
         "tls12_only_client": ("X25519:secp256r1", ssl.TLSVersion.TLSv1_2, mode == TLS_MODE_COMPAT, None),
     }
+    expected_sigalg = {}
+    if pq_auth:
+        # A browser-like client must still get the classical certificate; an
+        # ML-DSA client must get the post-quantum one.
+        expectations["classical_signature_client"] = (TLS_HYBRID_GROUP, None, True, TLS_HYBRID_GROUP)
+        expectations["pq_signature_client"] = (TLS_HYBRID_GROUP, None, True, TLS_HYBRID_GROUP)
+        expected_sigalg = {"classical_signature_client": (TLS_CLASSICAL_SIGALGS, False),
+                           "pq_signature_client": (PQ_SIGNATURE_SCHEME, True)}
     for name, (groups, maximum_version, expect_accept, expect_group) in expectations.items():
+        sigalgs, want_pq = expected_sigalg.get(name, (None, None))
         try:
-            client_ctx = _tls_probe_client_context(certificate_pem, groups, maximum_version)
+            client_ctx = _tls_probe_client_context(certificate_pem, groups, maximum_version, sigalgs)
             server, client = _tls_memory_handshake(server_ctx, client_ctx)
             outcome = {
                 "accepted": True,
                 "version": server.version(),
                 "group": server.group(),
                 "client_group": client.group(),
+                "server_signature": server.server_sigalg() if hasattr(server, "server_sigalg") else None,
             }
         except ssl.SSLError as exc:
             outcome = {"accepted": False, "error": exc.reason or str(exc)}
@@ -955,6 +1056,8 @@ def verify_tls_policy(server_ctx: ssl.SSLContext, mode: str, certificate_pem: st
             )
         elif expect_group and outcome.get("group") != expect_group:
             report["failures"].append(f"{name}: expected group {expect_group}, got {outcome.get('group')}")
+        elif want_pq is not None and (outcome.get("server_signature") == PQ_SIGNATURE_SCHEME) != want_pq:
+            report["failures"].append(f"{name}: unexpected server signature {outcome.get('server_signature')}")
     report["verified"] = not report["failures"]
     return report
 
@@ -962,11 +1065,30 @@ def verify_tls_policy(server_ctx: ssl.SSLContext, mode: str, certificate_pem: st
 def prepare_https_context() -> ssl.SSLContext:
     """Build and self-verify the HTTPS context for TLS_MODE; raise TLSPolicyError if unenforceable."""
     global TLS_POLICY_STATUS
-    ctx = build_server_tls_context(TLS_MODE, CERT_PATH, KEY_PATH, key_password=tls_key_passphrase())
+    pq_supported, pq_reason = pq_auth_support()
+    pq_chain = (PQ_CERT_PATH, PQ_KEY_PATH) if (
+        pq_supported and PQ_CERT_PATH and os.path.isfile(PQ_CERT_PATH) and os.path.isfile(PQ_KEY_PATH)) else None
+    try:
+        ctx = build_server_tls_context(TLS_MODE, CERT_PATH, KEY_PATH, key_password=tls_key_passphrase(), pq_chain=pq_chain)
+    except ssl.SSLError as exc:
+        if not pq_chain:
+            raise
+        print(f"Post-quantum certificate notice: OpenSSL refused it ({exc}); serving the classical certificate only.")
+        pq_chain, pq_reason = None, f"OpenSSL refused the ML-DSA certificate ({exc})"
+        ctx = build_server_tls_context(TLS_MODE, CERT_PATH, KEY_PATH, key_password=tls_key_passphrase())
     with open(CERT_PATH, "rb") as cert_file:
         certificate_pem = cert_file.read()
-    report = verify_tls_policy(ctx, TLS_MODE, certificate_pem.decode("ascii"))
+    trusted = certificate_pem
+    pq_pem = None
+    if pq_chain:
+        with open(PQ_CERT_PATH, "rb") as cert_file:
+            pq_pem = cert_file.read()
+        trusted = certificate_pem.strip() + b"\n" + pq_pem
+    report = verify_tls_policy(ctx, TLS_MODE, trusted.decode("ascii"), pq_auth=bool(pq_chain))
     report["certificate"] = describe_certificate(certificate_pem)
+    report["pq_certificate"] = describe_certificate(pq_pem) if pq_pem else None
+    report["pq_authentication"] = bool(pq_chain)
+    report["pq_authentication_reason"] = "" if pq_chain else (pq_reason or "no ML-DSA certificate")
     report["minimum_tls_version"] = "TLSv1.2" if TLS_MODE == TLS_MODE_COMPAT else "TLSv1.3"
     report["groups"] = TLS_GROUP_POLICY[TLS_MODE] if report["hybrid_supported"] else "OpenSSL defaults"
     if report["hybrid_supported"] and not report["verified"]:
@@ -992,9 +1114,11 @@ def tls_policy_summary() -> str:
         TLS_MODE_HYBRID: "classical TLS 1.3 fallback allowed",
         TLS_MODE_COMPAT: "classical TLS 1.2/1.3 fallback allowed",
     }[status["mode"]]
+    auth = ("ML-DSA-65 certificate for clients that support it, RSA-2048 otherwise"
+            if status.get("pq_authentication") else "RSA-2048 certificate")
     return (
         f"mode={status['mode']}, {status['minimum_tls_version']}+, prefers {TLS_HYBRID_GROUP}, "
-        f"{fallback}; self-check {'passed' if status.get('verified') else 'FAILED'} ({status['openssl']})"
+        f"{fallback}; {auth}; self-check {'passed' if status.get('verified') else 'FAILED'} ({status['openssl']})"
     )
 
 # ── v2 Encryption Core (AES-256-GCM + DEK/KEK) ───────────────────────────
@@ -2871,15 +2995,25 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
             except (ssl.SSLError, ValueError):
                 group = None
         cipher = connection.cipher() if connection is not None else None
+        signature = None
+        if connection is not None and hasattr(connection, 'server_sigalg'):
+            try:
+                signature = connection.server_sigalg()
+            except (ssl.SSLError, ValueError):
+                signature = None
+        pq_auth = signature == PQ_SIGNATURE_SCHEME
         return {
             'tls_version': connection.version() if connection is not None else None,
             'cipher': cipher[0] if cipher else None,
             'key_exchange_group': group,
             'hybrid_post_quantum_key_exchange': group == TLS_HYBRID_GROUP,
+            'server_signature': signature,
             'server_tls_mode': TLS_POLICY_STATUS.get('mode', TLS_MODE),
             'server_policy': tls_policy_summary(),
-            'certificate': TLS_POLICY_STATUS.get('certificate'),
-            'post_quantum_authentication': False,
+            # The certificate this connection was authenticated with.
+            'certificate': TLS_POLICY_STATUS.get('pq_certificate') if pq_auth else TLS_POLICY_STATUS.get('certificate'),
+            'post_quantum_authentication': pq_auth,
+            'server_offers_post_quantum_certificate': bool(TLS_POLICY_STATUS.get('pq_authentication')),
         }
 
     def is_https_request(self) -> bool:
@@ -3697,6 +3831,9 @@ def start_servers():
 
 
 def build_tray_menu(gui_session: bool):
+    # Imported here, not at module load: a headless Linux server has no tray
+    # (and pystray's X11 backend fails to import without a display).
+    import pystray
     urls = lan_gallery_urls()
     if len(urls) == 1:
         phone = pystray.MenuItem("Copy phone link", copy_link_action(urls[0]))
@@ -3719,6 +3856,7 @@ def setup_system_tray(detached=False):
     """Show the notification-area icon. Detached, it runs on its own thread."""
     global TRAY_ICON
     try:
+        import pystray
         vault_name = os.path.basename(os.path.normpath(VAULT_FOLDER)) if VAULT_FOLDER else "no vault"
         TRAY_ICON = pystray.Icon("CryptHaven", create_tray_icon_image(), f"CryptHaven · {vault_name}"[:120],
                                  build_tray_menu(gui_session=detached))
@@ -3891,8 +4029,10 @@ def tls_status_line() -> str:
     status = TLS_POLICY_STATUS or {}
     if status.get("hybrid_supported") and status.get("verified"):
         lead = ("requires" if status.get("mode") == TLS_MODE_STRICT else "prefers")
-        return (f"HTTPS {lead} post-quantum hybrid key exchange (X25519MLKEM768). "
+        auth = ("Browsers that support ML-DSA (Edge 158 verified) also get a post-quantum certificate; others get RSA-2048."
+                if status.get("pq_authentication") else
                 "The certificate is RSA-2048, so server authentication is classical.")
+        return f"HTTPS {lead} post-quantum hybrid key exchange (X25519MLKEM768). {auth}"
     return f"HTTPS uses classical key exchange only ({status.get('reason') or 'this runtime has no hybrid support'})."
 
 

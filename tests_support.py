@@ -79,7 +79,7 @@ class LiveServerCase(VaultCase):
             self.servers.append(server)
             self.threads.append(thread)
         self.port = servers[0].server_address[1]
-        with open(cs.CERT_PATH, encoding="ascii") as cert:
+        with open(cs.TRUST_BUNDLE_PATH, encoding="ascii") as cert:  # both certificates: OpenSSL 3.5 clients get the ML-DSA one
             self.client_ctx = ssl.create_default_context(cadata=cert.read())
 
     def tearDown(self):

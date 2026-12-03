@@ -46,7 +46,7 @@ CryptHaven v0.3.3 moves all vault cryptography into the browser. The local serve
 
 TLS 1.3 by default, with HSTS. Key exchange prefers hybrid post-quantum `X25519MLKEM768`. Strict mode requires it; compat mode explicitly re-enables TLS 1.2. The chosen mode is verified with in-process handshakes before any listener binds.
 
-The self-signed certificate is RSA-2048, so **server authentication is classical**. See [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md).
+Server authentication uses two self-signed certificates chosen per connection: **ML-DSA-65 (post-quantum)** for clients that offer it (Edge 158 verified), and **RSA-2048 (classical)** for the rest. See [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md).
 
 ### Integrity and recovery
 

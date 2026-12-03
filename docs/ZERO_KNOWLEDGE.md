@@ -84,7 +84,7 @@ It cannot see file names, folder names, dates or favourites, because all of them
 - **The unlocked device.** While the gallery is open, the browser holds the DEK as a non-extractable key, plus the decrypted thumbnails and media you have viewed. Locking, closing the tab or 15 minutes of inactivity releases them. Malware on that device is outside this model.
 - **Saving.** Anyone who can unlock can save what they see. The "Allow downloads" option only shows or hides the download controls.
 - **Large videos.** A video is decrypted whole in browser memory before it plays. Very large files need a device with enough RAM.
-- **Transport.** TLS 1.3 prefers the post-quantum hybrid `X25519MLKEM768` key exchange, but the self-signed certificate is RSA-2048, so server authentication is classical. See [TRANSPORT_SECURITY.md](TRANSPORT_SECURITY.md).
+- **Transport.** TLS 1.3 prefers the post-quantum hybrid `X25519MLKEM768` key exchange. Server authentication is ML-DSA-65 for clients that support it and RSA-2048 otherwise. See [TRANSPORT_SECURITY.md](TRANSPORT_SECURITY.md).
 
 ## How this is tested
 

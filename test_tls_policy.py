@@ -24,6 +24,7 @@ import crypthaven_server as cs  # noqa: E402
 
 HYBRID_SUPPORTED, HYBRID_REASON = cs.tls_runtime_hybrid_support()
 HYBRID = cs.TLS_HYBRID_GROUP
+PQ_SUPPORTED, PQ_REASON = cs.pq_auth_support()
 
 
 class TLSModeResolutionTests(unittest.TestCase):
@@ -89,8 +90,11 @@ class TemporaryVaultTLSTestCase(unittest.TestCase):
                 thread.start()
                 self.threads.append(thread)
         self.port = servers[0].server_address[1]
+        # Both certificates: OpenSSL 3.5 clients are served the ML-DSA-65 one.
+        with open(cs.TRUST_BUNDLE_PATH, "r", encoding="ascii") as bundle_file:
+            self.certificate_pem = bundle_file.read()
         with open(cs.CERT_PATH, "r", encoding="ascii") as cert_file:
-            self.certificate_pem = cert_file.read()
+            self.classical_pem = cert_file.read()
         return self.port
 
 
@@ -161,8 +165,10 @@ class TLSSelfTestTests(unittest.TestCase):
 class LiveListenerPolicyTests(TemporaryVaultTLSTestCase):
     """Real TCP handshakes against listeners created by bind_https_server()."""
 
-    def client_context(self, groups=None, maximum_version=None, trust_vault_cert=True):
-        ctx = ssl.create_default_context(cadata=self.certificate_pem if trust_vault_cert else None)
+    def client_context(self, groups=None, maximum_version=None, trust_vault_cert=True, sigalgs=None, cadata=None):
+        ctx = ssl.create_default_context(cadata=(cadata or self.certificate_pem) if trust_vault_cert else None)
+        if sigalgs:
+            ctx.set_server_sigalgs(sigalgs)
         if groups:
             ctx.set_groups(groups)
         if maximum_version:
@@ -196,8 +202,14 @@ class LiveListenerPolicyTests(TemporaryVaultTLSTestCase):
         self.assertEqual(body["key_exchange_group"], HYBRID)
         self.assertTrue(body["hybrid_post_quantum_key_exchange"])
         self.assertEqual(body["server_tls_mode"], mode)
-        self.assertFalse(body["post_quantum_authentication"])
-        self.assertTrue(body["certificate"].startswith("RSA-2048"))
+        if PQ_SUPPORTED:
+            # OpenSSL 3.5 clients offer ML-DSA, so they are authenticated post-quantum too.
+            self.assertTrue(body["post_quantum_authentication"])
+            self.assertEqual(body["server_signature"], "mldsa65")
+            self.assertTrue(body["certificate"].startswith("ML-DSA-65"))
+        else:
+            self.assertFalse(body["post_quantum_authentication"])
+            self.assertTrue(body["certificate"].startswith("RSA-2048"))
 
     def test_hybrid_default_mode(self):
         self.start_https(cs.TLS_MODE_HYBRID)
@@ -230,6 +242,45 @@ class LiveListenerPolicyTests(TemporaryVaultTLSTestCase):
         self.assertEqual(client_group, "x25519")
         self.assertTrue(body["cipher"].startswith("ECDHE-"))
         self.assertFalse(body["hybrid_post_quantum_key_exchange"])
+
+    @unittest.skipUnless(PQ_SUPPORTED, f"ML-DSA certificates unavailable: {PQ_REASON}")
+    def test_classical_certificate_for_clients_without_ml_dsa(self):
+        self.start_https(cs.TLS_MODE_HYBRID)
+        # A client that offers no ML-DSA (Safari today) and trusts only the RSA certificate still works.
+        ctx = self.client_context(sigalgs=cs.TLS_CLASSICAL_SIGALGS, cadata=self.classical_pem)
+        body, client_group, _ = self.tls_status(ctx)
+        self.assertEqual(client_group, HYBRID)
+        self.assertFalse(body["post_quantum_authentication"])
+        self.assertTrue(body["server_signature"].startswith(("rsa_", "ecdsa_")))
+        self.assertTrue(body["certificate"].startswith("RSA-2048"))
+        self.assertTrue(body["server_offers_post_quantum_certificate"])
+        self.assertEqual(self.certificate_pem.count("BEGIN CERTIFICATE"), 2)
+        status = cs.TLS_POLICY_STATUS
+        self.assertTrue(status["pq_authentication"])
+        self.assertEqual(status["probes"]["pq_signature_client"]["server_signature"], "mldsa65")
+
+    @unittest.skipUnless(PQ_SUPPORTED, f"ML-DSA certificates unavailable: {PQ_REASON}")
+    def test_post_quantum_certificate_can_be_turned_off(self):
+        self.assertTrue(cs.generate_self_signed_ssl_certificate())
+        self.assertTrue(os.path.isfile(cs.PQ_CERT_PATH))
+        with mock.patch.dict(os.environ, {cs.PQ_CERT_ENV: "off"}):
+            self.assertTrue(cs.generate_self_signed_ssl_certificate())
+            self.assertFalse(os.path.exists(cs.PQ_CERT_PATH))
+            self.assertFalse(os.path.exists(cs.PQ_KEY_PATH))
+            self.start_https(cs.TLS_MODE_HYBRID)
+            body, _, _ = self.tls_status(self.client_context())
+        self.assertFalse(body["post_quantum_authentication"])
+        self.assertFalse(body["server_offers_post_quantum_certificate"])
+        self.assertEqual(self.certificate_pem.count("BEGIN CERTIFICATE"), 1)
+
+    @unittest.skipUnless(PQ_SUPPORTED, f"ML-DSA certificates unavailable: {PQ_REASON}")
+    def test_post_quantum_key_is_encrypted_at_rest(self):
+        self.assertTrue(cs.generate_self_signed_ssl_certificate())
+        with open(cs.PQ_KEY_PATH, "rb") as key_file:
+            pem = key_file.read()
+        self.assertIn(b"ENCRYPTED PRIVATE KEY", pem)
+        with self.assertRaises(TypeError):
+            cs.serialization.load_pem_private_key(pem, password=None)
 
     def test_certificate_validation_is_preserved(self):
         self.start_https(cs.TLS_MODE_HYBRID)

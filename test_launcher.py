@@ -165,9 +165,13 @@ class OptionsAndTrayTests(unittest.TestCase):
             self.assertEqual(cs.load_vault_history(), [os.path.abspath(self.temp.name)])  # other settings kept
 
     def test_tray_menu_is_plain_and_complete(self):
+        try:
+            import pystray  # noqa: F401  (no tray backend on a headless Linux runner)
+        except Exception as exc:
+            self.skipTest(f"pystray unavailable: {exc}")
         with mock.patch.object(cs, "LAN_IPS", ["192.168.1.20"]), mock.patch.object(cs, "HTTPS_PORT", 8443):
             menu = cs.build_tray_menu(gui_session=True)
-            labels = [item.text for item in menu.items if item.text and item is not cs.pystray.Menu.SEPARATOR]
+            labels = [item.text for item in menu.items if item.text and item is not __import__('pystray').Menu.SEPARATOR]
             self.assertEqual(cs.lan_gallery_urls(), ["https://192.168.1.20:8443"])
         self.assertEqual(labels, ["Open gallery", "Show CryptHaven", "Copy phone link", "Back up to Google Drive",
                                   "Switch vault…", "Quit CryptHaven"])

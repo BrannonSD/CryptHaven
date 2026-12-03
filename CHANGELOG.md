@@ -70,7 +70,11 @@
 - **Behavior change:** the default minimum protocol is now TLS 1.3 (previously TLS 1.2). Devices that only support TLS 1.2 need `compat`.
 - Before binding any listener, CryptHaven runs in-process handshakes against the live TLS context to verify the chosen mode. HTTPS does not start if any result is unexpected, and strict mode refuses runtimes that lack hybrid support.
 - Added `GET /api/tls_status`, which reports the negotiated protocol, cipher and key-exchange group for the requesting connection. It is available before login.
-- The server certificate is unchanged: RSA-2048 with SHA-256. Authentication remains classical; see `docs/TRANSPORT_SECURITY.md`.
+- **Post-quantum certificate.** An ML-DSA-65 (FIPS 204) certificate is added beside the RSA-2048 one. OpenSSL serves it to clients that offer ML-DSA signatures (Edge 158 verified, giving fully post-quantum TLS) and RSA to everyone else.
+  - The startup self-check proves both paths.
+  - `/api/tls_status` and Settings report the server signature for each connection.
+  - Verifying clients should trust `trust_bundle.pem`.
+  - `CRYPTHAVEN_PQ_CERT=off` serves RSA only.
 
 ### Distribution
 

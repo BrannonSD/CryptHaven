@@ -2283,8 +2283,13 @@
       connCard.replaceChildren(h('h4', { text: 'This connection' }), h('dl', { class: 'kv' },
         h('dt', { text: 'Protocol' }), h('dd', { text: `${t.tls_version || '?'} · ${t.cipher || ''}` }),
         h('dt', { text: 'Key exchange' }), h('dd', {}, `${t.key_exchange_group || 'unknown'} `, t.hybrid_post_quantum_key_exchange ? h('span', { class: 'badge ok', text: 'Post-quantum hybrid' }) : h('span', { class: 'badge warn', text: 'Classical' })),
-        h('dt', { text: 'Server policy' }), h('dd', { text: t.server_policy || '' }),
-        h('dt', { text: 'Certificate' }), h('dd', { text: t.certificate || '' })));
+        h('dt', { text: 'Server identity' }), h('dd', {}, `${t.server_signature || 'unknown'} `,
+          t.post_quantum_authentication ? h('span', { class: 'badge ok', text: 'Post-quantum (ML-DSA-65)' }) : h('span', { class: 'badge warn', text: 'Classical' })),
+        h('dt', { text: 'Certificate' }), h('dd', { text: t.certificate || '' }),
+        ...(t.server_offers_post_quantum_certificate && !t.post_quantum_authentication
+          ? [h('dt', { text: '' }), h('dd', { class: 'muted', text: 'CryptHaven also offers an ML-DSA-65 (post-quantum) certificate. This browser didn’t ask for one, so it was given the classical certificate.' })]
+          : []),
+        h('dt', { text: 'Server policy' }), h('dd', { text: t.server_policy || '' })));
     } catch (e) { connCard.remove(); }
   }
 
