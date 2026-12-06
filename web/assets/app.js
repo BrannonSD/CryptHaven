@@ -85,6 +85,20 @@
     return out;
   }
   const displayName = (item) => (item.live_parent ? `Live Photo motion (${(S.index.find((i) => i.enc_id === item.live_parent) || {}).name || 'unknown'})` : item.name);
+  // Every encrypted media file an item owns: its parts for large media, else
+  // the file named by enc_id. A damaged part list still names what it can, so
+  // deleting the item never leaves known parts behind.
+  function mediaFileIds(item) {
+    if (!V.isParted(item)) return [item.enc_id];
+    try { return V.partIds(item); } catch (e) {
+      return Number.isInteger(item.parts) && item.parts >= 1 && item.parts <= V.MAX_PARTS && /^enc_[0-9a-f]{32}\.enc$/.test(item.enc_id)
+        ? Array.from({ length: item.parts }, (_, i) => V.partId(item.enc_id, i)) : [];
+    }
+  }
+  // Uploads above this size are stored as parts once the vault allows large files.
+  const PARTED_ABOVE_BYTES = 64 * 1024 * 1024;
+  const MAX_FILE_BYTES = 64 * 1024 ** 3;
+  const envelopeVersion = () => S.session.envelope_version || 1;
 
   function sniff(b) {
     const s = (o, str) => b.length >= o + str.length && str.split('').every((c, i) => b[o + i] === c.charCodeAt(0));
@@ -445,7 +459,16 @@
     return p;
   }
 
+  // The server reads each file back from disk after writing it and returns its
+  // SHA-256; an upload only counts once that matches what this device sent.
   async function putBlob(id, bytes, onProgress) {
+    const sent = V.toHex(await V.sha256(bytes));
+    const data = await putBlobUnchecked(id, bytes, onProgress);
+    if (data.sha256 !== sent) throw new ApiError('The PC did not store an exact copy of this file. Nothing was added.', 0);
+    return data;
+  }
+
+  async function putBlobUnchecked(id, bytes, onProgress) {
     if (!onProgress) return req(`/api/vault/blob/${encodeURIComponent(id)}`, { method: 'PUT', body: bytes, headers: { 'Content-Type': 'application/octet-stream' } });
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
@@ -576,7 +599,52 @@
     return job;
   }
 
+  // Large media: parts are fetched and decrypted one at a time (the next one
+  // downloads while the current one decrypts) into a Blob that the browser can
+  // keep outside the JavaScript heap. At most two parts are in memory at once.
+  async function partedBlob(item, onProgress, signal) {
+    const ids = V.partIds(item);
+    const n = ids.length;
+    const partLength = (i) => (i < n - 1 ? item.part_size : item.size - item.part_size * (n - 1));
+    const fetchPart = (i) => {
+      const p = fetchBytes(`/api/vault/blob/${encodeURIComponent(ids[i])}`, null, signal);
+      p.catch(() => {});   // awaited below; a prefetch that is never reached must not surface as an unhandled rejection
+      return p;
+    };
+    const pieces = [];
+    let kind = null, type = 'application/octet-stream', done = 0;
+    let next = fetchPart(0);
+    for (let i = 0; i < n; i++) {
+      const bytes = await next;
+      next = i + 1 < n ? fetchPart(i + 1) : null;
+      if (signal && signal.aborted) { V.wipe(bytes); throw new DOMException('Aborted', 'AbortError'); }
+      let plain;
+      try { plain = await V.decrypt(bytes, V.partContext(item.enc_id, i, n), S.keys); } finally { V.wipe(bytes); }
+      if (plain.length !== partLength(i)) { V.wipe(plain); throw new Error('A part of this item has the wrong size'); }
+      if (i === 0) [kind, type] = sniff(plain);
+      pieces.push(new Blob([plain]));
+      done += plain.length;
+      V.wipe(plain);
+      if (onProgress) onProgress(done / item.size);
+    }
+    return { blob: new Blob(pieces, { type: kind ? type : 'application/octet-stream' }), kind, type };
+  }
+
+  // Duplicate check for large media, one part in memory at a time: a hash of the
+  // part hashes (a different value from a whole-file hash, so it only matches
+  // another large copy of the same file).
+  async function partedFingerprint(item) {
+    const ids = V.partIds(item);
+    const hashes = [];
+    for (let i = 0; i < ids.length; i++) {
+      const plain = await decryptBlob(ids[i], V.partContext(item.enc_id, i, ids.length));
+      try { hashes.push(await V.sha256(plain)); } finally { V.wipe(plain); }
+    }
+    return `parts:${V.toHex(await V.sha256(V.concat(...hashes)))}`;
+  }
+
   async function mediaBlob(item, onProgress, signal) {
+    if (V.isParted(item)) return partedBlob(item, onProgress, signal);
     const plain = await decryptBlob(item.enc_id, `media:${item.enc_id}`, onProgress, signal);
     const [kind, type] = sniff(plain);
     const blob = new Blob([plain], { type: kind ? type : 'application/octet-stream' });
@@ -591,7 +659,10 @@
     if (pending.has(key)) return pending.get(key);
     const job = (async () => {
       const { blob, kind, type } = await mediaBlob(item, onProgress, signal);
-      const entry = { url: URL.createObjectURL(blob), kind, type, blob };
+      const parted = V.isParted(item);
+      // Keep at most one large item decrypted besides the one on screen.
+      if (parted) for (const [k, v] of [...mediaCache.map]) if (v.parted && !mediaCache.pinned.has(k)) { URL.revokeObjectURL(v.url); mediaCache.map.delete(k); }
+      const entry = { url: URL.createObjectURL(blob), kind, type, blob, parted };
       mediaCache.set(item.enc_id, entry);
       return entry;
     })().finally(() => pending.delete(key));
@@ -1270,11 +1341,11 @@
       return out;
     });
     const live = new Set();
-    for (const item of S.index) { live.add(item.enc_id); if (item.enc_thumb_id) live.add(item.enc_thumb_id); }
+    for (const item of S.index) { for (const id of mediaFileIds(item)) live.add(id); if (item.enc_thumb_id) live.add(item.enc_thumb_id); }
     const files = [];
     for (const item of removed) {
       if (isPlaceholder(item)) continue;
-      for (const id of [item.enc_id, item.enc_thumb_id]) if (id && !live.has(id)) files.push(id);
+      for (const id of [...mediaFileIds(item), item.enc_thumb_id]) if (id && !live.has(id)) files.push(id);
     }
     for (let i = 0; i < files.length; i += 5000) await req('/api/vault/delete', { method: 'POST', json: { ids: files.slice(i, i + 5000) } });
     return removed.filter(isMedia).length;
@@ -1364,6 +1435,7 @@
   async function downloadMany(ids) {
     if (!S.session.allow_downloads || !ids.length) return;
     if (ids.length === 1) { const f = byId.get(ids[0]); if (f) download(f); return; }
+    if (ids.some((id) => V.isParted(byId.get(id) || {}))) { toast('Large videos download one at a time. Open one and use Download original.', { kind: 'error' }); return; }
     const total = ids.reduce((s, id) => s + (byId.get(id)?.raw_size || 0), 0);
     if (total > 1.5 * 1024 ** 3) { toast('That selection is too large for one download. Select less than 1.5 GB.', { kind: 'error' }); return; }
     const prog = progressDialog(`Preparing ${plural(ids.length, 'file')}`, 'download');
@@ -2004,6 +2076,67 @@
     return { open, close, refreshChrome, isOpen: () => Boolean(root && root.isConnected) };
   })();
 
+  // ── Large files (one-time vault upgrade) ───────────────────────────────
+  async function requireFreeSpace(bytes) {
+    const s = await req('/api/session');
+    Object.assign(S.session, s);
+    const usable = (s.free_disk_bytes || 0) - (s.min_free_bytes || 0);
+    if (bytes > usable) throw new Error(`Not enough free space on the PC: this file needs ${formatBytes(bytes)} and ${formatBytes(Math.max(0, usable))} can be used.`);
+  }
+
+  // The data key is re-wrapped, unchanged, in a version 2 envelope. Nothing is
+  // re-encrypted. Releases before 0.3.5 refuse to unlock a version 2 vault, so
+  // none of them can misread, clean up or re-key its part files.
+  async function upgradeForLargeFiles(password) {
+    const material = await V.deriveMaterial(password, S.pub.kdf);
+    let raw = null, oldToken;
+    try {
+      const keyInfo = await req('/api/vault/keys');
+      if (keyInfo.state !== 'v3') throw new Error('Only a current (v3) vault can store large files.');
+      try { raw = await V.unwrapEnvelope(keyInfo.envelope, material); } catch (e) { throw new Error('That password is not correct.'); }
+      oldToken = await V.authToken(material);
+    } finally { V.wipe(material); }
+    try {
+      // Prove this is the key the library is encrypted with before re-wrapping it.
+      const { bytes } = await req('/api/vault/index', { raw: true });
+      await V.decryptIndex(bytes, { aes: await V.importDek(raw), fernet: null, allowV2: false });
+      const fresh = await V.createEnvelope(password, raw, undefined, 2);
+      await req('/api/vault/upgrade', { method: 'POST', json: { feature: 'large-files', old_token: oldToken, envelope: fresh.envelope, verifier: fresh.verifier } });
+    } finally { V.wipe(raw); }
+    S.pub = await req('/api/vault/public');
+    Object.assign(S.session, await req('/api/session'));
+    if (!S.session.large_files) throw new Error('The vault did not record the change. Nothing was uploaded.');
+  }
+
+  function enableLargeFiles({ reason } = {}) {
+    if (S.session.large_files) return Promise.resolve(true);
+    if (S.session.state !== 'v3' || readOnly()) return Promise.reject(new Error('Only a current (v3) vault can store large files.'));
+    const pw = passwordField('Master password', 'current-password');
+    const backed = h('input', { type: 'checkbox' });
+    const error = h('p', { class: 'hint', hidden: true });
+    const body = h('div', { class: 'dlg-body' },
+      reason ? h('p', { text: reason }) : null,
+      h('p', { text: 'Large videos and photos are stored as encrypted 16 MB parts, so there is no size limit and they also upload through remote access. Your existing photos and videos are not touched or re-encrypted.' }),
+      h('p', {}, h('strong', { text: 'This is one-way. ' }), 'Afterwards this vault opens only in CryptHaven 0.3.5 or later. Older versions report a wrong password and change nothing, so update every copy of CryptHaven you use with this vault, including the remote-access launcher.'),
+      h('label', { class: 'check' }, backed, h('div', {}, h('strong', { text: 'I have a current backup of this vault' }), h('span', { text: 'Recommended before any one-way change.' }))),
+      pw.node, error);
+    return dialog({
+      title: 'Allow large files in this vault?', iconName: 'upload', body,
+      actions: [
+        { text: 'Cancel', kind: 'ghost', value: false },
+        { text: 'Allow large files', kind: 'primary', busy: 'Checking on this device…', run: async () => {
+          error.hidden = true;
+          const problem = !backed.checked ? 'Confirm that you have a current backup first.' : !pw.input.value ? 'Enter the master password.' : null;
+          if (problem) { error.textContent = problem; error.hidden = false; return undefined; }
+          try { await upgradeForLargeFiles(pw.input.value); } catch (e) { error.textContent = e.message || 'The vault could not be changed.'; error.hidden = false; return undefined; }
+          pw.input.value = '';
+          return true;
+        } },
+      ],
+      onOpen: () => backed.focus(),
+    }).then(Boolean);
+  }
+
   // ── Uploads (encrypted in the browser before they leave the device) ────
   const uploads = (() => {
     let panel = null, list, totalBar, title, queue = [], active = 0, done = 0, failed = 0, totalBytes = 0, sentBytes = 0;
@@ -2051,19 +2184,38 @@
         const clips = group.filter((f) => LIVE_MOTION_RE.test(f.name) && f.size <= LIVE_MOTION_MAX_BYTES);
         if (stills.length === 1 && clips.length === 1) { motionFor.set(stills[0], clips[0]); isMotion.add(clips[0]); }
       }
+      const needLargeFiles = [];
       for (const file of files) {
         if (isMotion.has(file)) continue;
         const motion = motionFor.get(file) || null;
+        // Too big for one piece in a vault without large files: ask once, after the rest are queued.
+        if (!motion && file.size > S.session.max_upload_bytes && file.size <= MAX_FILE_BYTES && !S.session.large_files && S.session.state === 'v3') { needLargeFiles.push(file); continue; }
         const label = motion ? `${file.name} + ${extOf(motion.name)}` : file.name;
-        const row = h('li', {}, h('span', { class: 'fname', title: label }, motion ? h('span', { class: 'live-chip', text: 'LIVE' }) : null, label), h('span', { class: 'state', text: 'Waiting' }), h('div', { class: 'bar' }, h('i')));
-        list.append(row);
+        const row = uploadRow(label, Boolean(motion));
         const size = file.size + (motion ? motion.size : 0);
-        if (file.size > S.session.max_upload_bytes) { mark(row, 'error', `Larger than ${formatBytes(S.session.max_upload_bytes)}`); failed++; continue; }
+        const parted = !motion && Boolean(S.session.large_files) && file.size > PARTED_ABOVE_BYTES;
+        if (file.size > MAX_FILE_BYTES) { mark(row, 'error', `Larger than ${formatBytes(MAX_FILE_BYTES)}`); failed++; continue; }
+        if (!parted && file.size > S.session.max_upload_bytes) { mark(row, 'error', `Larger than ${formatBytes(S.session.max_upload_bytes)}`); failed++; continue; }
         if (!file.size || (motion && !motion.size)) { mark(row, 'error', 'Empty file'); failed++; continue; }
         if (!validName(file.name) || (motion && !validName(motion.name))) { mark(row, 'error', 'Unsupported file name'); failed++; continue; }
         totalBytes += size;
-        queue.push({ file, motion, size, row, folder, sent: 0 });
+        queue.push({ file, motion, size, row, folder, sent: 0, parted });
       }
+      pump();
+      if (needLargeFiles.length) offerLargeFiles(needLargeFiles, folder);
+    }
+
+    function uploadRow(label, live) {
+      const row = h('li', {}, h('span', { class: 'fname', title: label }, live ? h('span', { class: 'live-chip', text: 'LIVE' }) : null, label), h('span', { class: 'state', text: 'Waiting' }), h('div', { class: 'bar' }, h('i')));
+      list.append(row);
+      return row;
+    }
+
+    async function offerLargeFiles(files, folder) {
+      const ok = await enableLargeFiles({ reason: `${plural(files.length, 'file')} ${files.length === 1 ? 'is' : 'are'} larger than ${formatBytes(S.session.max_upload_bytes)}.` }).catch((e) => { fail(e); return false; });
+      if (ok) { add(files, folder); return; }
+      ensurePanel();
+      for (const file of files) { mark(uploadRow(file.name, false), 'error', `Larger than ${formatBytes(S.session.max_upload_bytes)} (large files are off)`); failed++; }
       pump();
     }
 
@@ -2093,6 +2245,13 @@
       const written = [];
       try {
         $('.state', job.row).textContent = 'Encrypting…';
+        if (job.parted) {
+          await sendParted(job, setProgress, written);
+          done++;
+          setProgress(1);
+          mark(job.row, 'done', 'Encrypted');
+          return;
+        }
         const plain = new Uint8Array(await job.file.arrayBuffer());
         const [kind, type] = sniff(plain);
         if (!kind) { V.wipe(plain); throw new Error('Not a photo or video'); }
@@ -2152,6 +2311,52 @@
       }
     }
 
+    // Large media: read, encrypt and upload one 16 MB part at a time, so memory
+    // use stays small whatever the file size. Each part counts only once the PC
+    // confirms its stored copy, and the item enters the index only after every
+    // part is stored; until then nothing references the parts.
+    async function sendParted(job, setProgress, written) {
+      const file = job.file;
+      const [kind] = sniff(new Uint8Array(await file.slice(0, 64).arrayBuffer()));
+      if (!kind) throw new Error('Not a photo or video');
+      await requireFreeSpace(file.size);
+      $('.state', job.row).textContent = 'Preparing…';
+      const thumb = await makeThumbnail(file, kind);
+      const id = V.newId('enc_', 16);
+      const n = Math.ceil(file.size / V.PART_SIZE);
+      if (n > V.MAX_PARTS) throw new Error('This file is too large');
+      for (let i = 0; i < n; i++) {
+        const start = i * V.PART_SIZE;
+        const end = Math.min(file.size, start + V.PART_SIZE);
+        const plain = new Uint8Array(await file.slice(start, end).arrayBuffer());
+        if (plain.length !== end - start) { V.wipe(plain); throw new Error('The file changed while it was being read'); }
+        const ct = await V.encrypt(plain, V.partContext(id, i, n), S.keys.aes);
+        V.wipe(plain);
+        const pid = V.partId(id, i);
+        written.push(pid);   // before the request: if the reply is lost, the cleanup still removes the part
+        try {
+          await putBlob(pid, ct, (p) => setProgress(Math.min(0.97, (start + p * (end - start)) / file.size)));
+        } catch (e) {
+          if (e.status === 409) written.pop();   // an existing file with this name is never ours to remove
+          throw e;
+        }
+      }
+      let thumbId = null;
+      if (thumb) {
+        thumbId = V.newId('enc_t_', 8);
+        await putBlob(thumbId, await V.encrypt(thumb, `thumb:${thumbId}`, S.keys.aes));
+        written.push(thumbId);
+        thumbCache.set(thumbId, { url: URL.createObjectURL(new Blob([thumb], { type: 'image/jpeg' })) });
+      }
+      additions.push({
+        enc_id: id, name: file.name, subfolder: job.folder, rel_path: job.folder ? `${job.folder}/${file.name}` : file.name,
+        size: file.size, parts: n, part_size: V.PART_SIZE, is_video: kind === 'video', is_live_photo: false,
+        mtime: (file.lastModified || Date.now()) / 1000, starred: false, enc_thumb_id: thumbId,
+      });
+      written.length = 0;
+      await flush();
+    }
+
     // Uploads that finish close together are added to the index in one commit.
     // Every caller waits for the commit that carries its items; restarting the
     // timer must not drop an earlier caller's promise (it left a row at 97%).
@@ -2167,7 +2372,7 @@
             await commitIndex((ix) => { ix.push(...batch); });
             waiters.forEach((w) => w.resolve());
           } catch (e) {
-            req('/api/vault/delete', { method: 'POST', json: { ids: batch.flatMap((b) => [b.enc_id, b.enc_thumb_id].filter(Boolean)) } }).catch(() => {});
+            req('/api/vault/delete', { method: 'POST', json: { ids: batch.flatMap((b) => [...mediaFileIds(b), b.enc_thumb_id].filter(Boolean)) } }).catch(() => {});
             waiters.forEach((w) => w.reject(e));
           }
         }, 250);
@@ -2190,26 +2395,36 @@
   function uploadTarget() { return SPECIAL[S.view] ? '' : S.view; }
 
   // ── Maintenance (all client-side) ──────────────────────────────────────
+  // media: file id -> its item and encryption context (a large item has one entry per part).
   function referencedIds() {
-    const media = new Map(), thumbs = new Map();
+    const media = new Map(), thumbs = new Map(), damaged = [];
     for (const item of S.index) {
       if (isPlaceholder(item)) continue;
-      media.set(item.enc_id, item);
+      if (V.isParted(item)) {
+        let ids;
+        try { ids = V.partIds(item); } catch (e) { damaged.push(item); ids = mediaFileIds(item); }
+        ids.forEach((id, i) => media.set(id, { item, context: V.partContext(item.enc_id, i, ids.length) }));
+      } else {
+        media.set(item.enc_id, { item, context: `media:${item.enc_id}` });
+      }
       if (item.enc_thumb_id) thumbs.set(item.enc_thumb_id, item);
     }
-    return { media, thumbs };
+    return { media, thumbs, damaged };
   }
 
   async function integrityReport() {
     const inv = await req('/api/vault/inventory');
     const files = new Map(inv.files.map((f) => [f.id, f]));
-    const { media, thumbs } = referencedIds();
-    const missingMedia = [...media.values()].filter((i) => !files.has(i.enc_id));
+    const { media, thumbs, damaged } = referencedIds();
+    // An item is missing if any of its files is (for large media, any part).
+    const missing = new Set(damaged);
+    for (const [id, ref] of media) if (!files.has(id)) missing.add(ref.item);
+    const missingMedia = [...missing];
     const missingThumbs = [...thumbs.values()].filter((i) => !files.has(i.enc_thumb_id));
     const unindexed = inv.files.filter((f) => !media.has(f.id) && !thumbs.has(f.id));
     const conflicts = [...media.keys()].filter((id) => thumbs.has(id));
     const legacy = S.pub.state === 'v3' ? inv.files.filter((f) => f.format !== 3 && (media.has(f.id) || thumbs.has(f.id))) : [];
-    return { missingMedia, missingThumbs, unindexed, unexpected: inv.unexpected, conflicts, legacy, inv,
+    return { missingMedia, missingThumbs, unindexed, unexpected: inv.unexpected, conflicts, legacy, inv, media,
       healthy: !(missingMedia.length || missingThumbs.length || unindexed.length || inv.unexpected.length || conflicts.length) };
   }
 
@@ -2239,19 +2454,21 @@
         while (work.length) {
           if (prog.cancelled) throw new Error('Cancelled');
           const id = work.shift();
-          const context = media.has(id) ? `media:${id}` : `thumb:${id}`;
+          const context = media.has(id) ? media.get(id).context : `thumb:${id}`;
           const bytes = await fetchBytes(`/api/vault/blob/${encodeURIComponent(id)}`);
           const plain = await V.decrypt(bytes, context, oldKeys);
           const ct = await V.encrypt(plain, context, newAes);
           V.wipe(plain, bytes);
-          await req(`/api/vault/rewrite/${token}/blob/${encodeURIComponent(id)}`, { method: 'PUT', body: ct, headers: { 'Content-Type': 'application/octet-stream' } });
+          const sent = V.toHex(await V.sha256(ct));
+          const staged = await req(`/api/vault/rewrite/${token}/blob/${encodeURIComponent(id)}`, { method: 'PUT', body: ct, headers: { 'Content-Type': 'application/octet-stream' } });
+          if (staged.sha256 !== sent) throw new Error('The PC did not store an exact copy of a re-encrypted file. Nothing was changed.');
           doneCount++;
           prog.update(doneCount, ids.length, `Re-encrypting ${numberFormat.format(doneCount)} of ${numberFormat.format(ids.length)} files on this device…`);
         }
       };
       await Promise.all([worker(), worker(), worker()]);
       prog.update(ids.length, ids.length, 'Sealing the new key…');
-      const fresh = await V.createEnvelope(password, newRaw);
+      const fresh = await V.createEnvelope(password, newRaw, undefined, envelopeVersion());
       const index = await V.encryptIndex(S.index, newAes);
       await req(`/api/vault/rewrite/${token}/commit`, { method: 'POST', json: { index: V.toB64(index), envelope: fresh.envelope, verifier: fresh.verifier } });
       token = null;
@@ -2371,7 +2588,7 @@
         } catch (e) { throw new Error('Current password is incorrect.'); }
         const oldToken = await V.authToken(material);
         V.wipe(material);
-        const fresh = await V.createEnvelope(next.input.value, raw);
+        const fresh = await V.createEnvelope(next.input.value, raw, undefined, envelopeVersion());
         V.wipe(raw);
         await req('/api/vault/password', { method: 'POST', json: { old_token: oldToken, envelope: fresh.envelope, verifier: fresh.verifier } });
         S.pub = await req('/api/vault/public');
@@ -2383,6 +2600,16 @@
       h('div', { class: 'card' }, h('h4', { text: 'Change master password' }),
         h('p', { text: readOnly() ? 'Migrate this legacy vault first (Maintenance).' : 'Re-wraps the vault key with a new password, on this device. Your media is not re-encrypted.' }),
         current.node, next.node, again.node, h('div', { class: 'row' }, submit, msg)),
+      h('div', { class: 'card' }, h('h4', {}, 'Large files ', h('span', { class: S.session.large_files ? 'badge ok' : 'badge', text: S.session.large_files ? 'On' : 'Off' })),
+        h('p', { text: S.session.large_files
+          ? 'Photos and videos over 64 MB are stored as encrypted 16 MB parts, so there is no size limit. This vault opens only in CryptHaven 0.3.5 or later.'
+          : `Uploads are limited to ${formatBytes(S.session.max_upload_bytes)}. Allowing large files stores bigger photos and videos as encrypted parts. It is one-way: afterwards this vault opens only in CryptHaven 0.3.5 or later.` }),
+        S.session.large_files ? null : h('div', { class: 'row' }, h('button', {
+          class: 'btn', disabled: readOnly() || S.session.state !== 'v3',
+          onclick: async () => {
+            try { if (await enableLargeFiles()) { toast('Large files are on for this vault.', { kind: 'success' }); pane.replaceChildren(); paneSecurity(pane); } } catch (e) { fail(e); }
+          },
+        }, icon('upload', 'icon sm'), 'Allow large files…'))),
       h('div', { class: 'card' }, h('h4', { text: 'Lock everywhere' }),
         h('p', { text: 'Signs out every device. Each browser forgets its keys and needs the password again.' }),
         h('div', { class: 'row' }, h('button', { class: 'btn', onclick: lock }, icon('lock', 'icon sm'), 'Lock vault'))));
@@ -2498,9 +2725,10 @@
         while (work.length && !stopped) {
           const item = work.shift();
           try {
-            const plain = await decryptBlob(item.enc_id, `media:${item.enc_id}`);
-            const key = V.toHex(await V.sha256(plain));
-            V.wipe(plain);
+            const key = V.isParted(item) ? await partedFingerprint(item) : await (async () => {
+              const plain = await decryptBlob(item.enc_id, `media:${item.enc_id}`);
+              try { return V.toHex(await V.sha256(plain)); } finally { V.wipe(plain); }
+            })();
             if (!groups.has(key)) groups.set(key, []);
             groups.get(key).push(item);
           } catch (e) { /* missing or damaged items are the integrity scan's job */ }

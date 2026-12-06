@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BrannonSD/CryptHaven/releases"><img alt="Version" src="https://img.shields.io/badge/version-v0.3.4--alpha-2f81f7?style=flat-square"></a>
+  <a href="https://github.com/BrannonSD/CryptHaven/releases"><img alt="Version" src="https://img.shields.io/badge/version-v0.3.5--alpha-2f81f7?style=flat-square"></a>
   <img alt="Windows" src="https://img.shields.io/badge/host-Windows%2010%2F11-0078d4?style=flat-square">
   <img alt="Zero-knowledge" src="https://img.shields.io/badge/server-zero--knowledge-16a34a?style=flat-square">
   <img alt="AES-256-GCM" src="https://img.shields.io/badge/at%20rest-AES--256--GCM-16a34a?style=flat-square">
@@ -84,6 +84,7 @@ Read the full design and its limits in **[docs/ZERO_KNOWLEDGE.md](docs/ZERO_KNOW
 | **Video** | A custom player with seek-by-drag, buffered range, volume, 0.5×–2× speed, loop, picture-in-picture and full screen. Double-tap either side seeks 10 s on touch screens. |
 | **Folders** | Nested folders with rename, move and delete (keep or remove the contents). The current folder expands in the sidebar, and subfolder chips sit above the grid. |
 | **Uploads** | Drag and drop or pick files. They are encrypted on your device, with per-file progress and batched index updates. |
+| **Large files** | Once you allow large files (Settings › Security), photos and videos over 64 MB are encrypted and stored as 16 MB parts, with no 128 MB limit. Each part is read back and confirmed on the PC before an upload counts. This is one-way: the vault then opens only in v0.3.5 or newer. |
 | **Maintenance** | Integrity scan, duplicate finder, migration of v1/v2 vaults, data-key rotation and password change. All of it runs in the browser. |
 | **Phone friendly** | Installable as a home-screen app, safe-area aware, with a drawer sidebar, long-press selection and touch gestures throughout. |
 | **Light and dark** | Follows the system theme, or pick one in Settings. |
@@ -133,7 +134,7 @@ See [SECURITY.md](SECURITY.md) and [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_S
 
 ### Windows app
 
-1. Download `CryptHaven-v0.3.4-alpha.exe` from [Releases](https://github.com/BrannonSD/CryptHaven/releases). You can also build it yourself, as described below.
+1. Download `CryptHaven-v0.3.5-alpha.exe` from [Releases](https://github.com/BrannonSD/CryptHaven/releases). You can also build it yourself, as described below.
 2. Run it. In the launcher, pick **New vault…** and choose an empty folder, or **Open folder…** for an existing vault. Recent vaults are listed with their status. Files already in a folder are never encrypted or imported; add photos by uploading them in the gallery.
 3. Your browser opens `https://127.0.0.1:8443`. Accept the self-signed certificate warning, or install and trust the certificate first.
 4. Choose a strong password. **It cannot be recovered.** CryptHaven has no reset mechanism by design.
@@ -190,7 +191,8 @@ Keep an independent backup before any migration.
 | `--tls-mode hybrid\|strict\|compat` / `CRYPTHAVEN_TLS_MODE` | Key-exchange policy (default `hybrid`). See [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_SECURITY.md). |
 | `CRYPTHAVEN_PORT`, `CRYPTHAVEN_HTTPS_PORT` | Ports (defaults `8080` for the redirect, `8443` for HTTPS). |
 | `CRYPTHAVEN_ALLOW_DOWNLOADS=true` | Show download controls by default. This is a convenience switch, not a protection. |
-| `CRYPTHAVEN_MAX_UPLOAD_MB` | Largest upload, in MB (default `128`). Media is encrypted whole in browser memory. |
+| `CRYPTHAVEN_MAX_UPLOAD_MB` | Largest single upload request, in MB (default `128`). Without large files, this is the largest file; with large files, files over 64 MB go up as 16 MB parts instead. |
+| `CRYPTHAVEN_MIN_FREE_MB` | Free space to keep on the vault's drive, in MB (default `1024`). Writes that would go below it are refused, so the index can always be saved. |
 | `CRYPTHAVEN_ALLOWED_HOSTS` | Extra host names to accept, comma separated. The default is localhost and the PC's LAN addresses. |
 | `CRYPTHAVEN_ENABLE_SHUTDOWN=true` | Allow the authenticated "shut down this PC" action. |
 | `CRYPTHAVEN_TLS_DIR` | Use a different folder for the TLS certificate store. |

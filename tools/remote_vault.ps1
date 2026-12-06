@@ -198,6 +198,15 @@ pause
             'empty'   { Fail "That folder is empty. Create the vault on this PC first (open CryptHaven normally); remote access never creates vaults." }
             'other'   { Fail "That folder is not a CryptHaven vault: $vaultPath" }
         }
+        # A vault that stores large files (key envelope version 2) opens only in 0.3.5 or newer.
+        $envelopeVersion = try { [int](Get-Content -LiteralPath (Join-Path $vaultPath 'vault_key_envelope.json') -Raw | ConvertFrom-Json).version } catch { 1 }
+        if ($envelopeVersion -ge 2) {
+            $ver = (Get-Item -LiteralPath $cfg.server).VersionInfo.ProductVersion
+            $semver = if ("$ver" -match '(\d+)\.(\d+)\.(\d+)') { [version]"$($Matches[1]).$($Matches[2]).$($Matches[3])" } else { $null }
+            if (-not $semver -or $semver -lt [version]'0.3.5') {
+                Fail "This vault stores large files and opens only in CryptHaven 0.3.5 or newer, but the launcher has $ver. Run: init -Server <newer CryptHaven EXE>"
+            }
+        }
         Ok "Vault $vaultPath ($state)"
         if (Test-Path -LiteralPath (Join-Path $vaultPath 'vault_migration.json')) {
             Say '  A migration journal is present; the server finishes or rolls it back on start.' Yellow

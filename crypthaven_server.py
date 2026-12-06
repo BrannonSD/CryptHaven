@@ -48,7 +48,7 @@ for _stream in (sys.stdout, sys.stderr):
 # ---------------------------------------------------------------------------
 
 # ── Configuration ──────────────────────────────────────────────────────────
-VERSION = "v0.3.4-alpha"
+VERSION = "v0.3.5-alpha"
 PORT = int(os.environ.get('CRYPTHAVEN_PORT', 8080))
 HTTPS_PORT = int(os.environ.get('CRYPTHAVEN_HTTPS_PORT', 8443))
 ALLOW_DOWNLOADS = os.environ.get('CRYPTHAVEN_ALLOW_DOWNLOADS', 'false').lower() == 'true'
@@ -87,6 +87,16 @@ DEK_SIZE = 32     # 256-bit data encryption key
 KEK_SALT_SIZE = 32  # 256-bit salt for Argon2id
 KEY_ENVELOPE_MAGIC = "CryptHaven-KeyEnvelope"
 KEY_ENVELOPE_VERSION = 1
+# Envelope version 2 marks a vault that may store large media as parts. Every
+# CryptHaven release before 0.3.5 refuses to unlock it, so no older version can
+# misread, clean up or re-key those part files. The upgrade is one-way.
+LARGE_FILES_ENVELOPE_VERSION = 2
+KEY_ENVELOPE_VERSIONS = (KEY_ENVELOPE_VERSION, LARGE_FILES_ENVELOPE_VERSION)
+# Part i of item enc_<32 hex>.enc is stored as enc_<32 hex>.p<i, 5 digits>.enc.
+PART_ID_RE = re.compile(r"enc_[0-9a-f]{32}\.p[0-9]{5}\.enc")
+# Writes that would leave less than this free on the vault's drive are refused,
+# so the index can always be saved (default 1 GiB).
+MIN_FREE_BYTES = int(os.environ.get('CRYPTHAVEN_MIN_FREE_MB', 1024)) * 1024 * 1024
 CONTENT_AAD_PREFIX = b"CryptHaven:v3:"
 ARGON2_TIME_COST = 3
 ARGON2_MEMORY_COST = 65536
@@ -1323,12 +1333,29 @@ def _scan_vault_format_version() -> int | None:
     return None
 
 
+def current_envelope_version() -> int | None:
+    """Version of the vault's key envelope, or None when there is none (or it is unreadable)."""
+    try:
+        with open(KEY_ENVELOPE_PATH, 'r', encoding='utf-8') as handle:
+            version = json.load(handle).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return version if version in KEY_ENVELOPE_VERSIONS else None
+
+
+def large_files_enabled() -> bool:
+    return current_envelope_version() == LARGE_FILES_ENVELOPE_VERSION
+
+
 def key_envelope_header(salt: bytes, *, time_cost=ARGON2_TIME_COST,
                         memory_cost=ARGON2_MEMORY_COST,
-                        parallelism=ARGON2_PARALLELISM) -> dict:
+                        parallelism=ARGON2_PARALLELISM,
+                        version=KEY_ENVELOPE_VERSION) -> dict:
+    if version not in KEY_ENVELOPE_VERSIONS:
+        raise ValueError("Unsupported key envelope version")
     return {
         "magic": KEY_ENVELOPE_MAGIC,
-        "version": KEY_ENVELOPE_VERSION,
+        "version": version,
         "kdf": "argon2id",
         "time_cost": time_cost,
         "memory_cost": memory_cost,
@@ -1341,9 +1368,10 @@ def key_envelope_aad(header: dict) -> bytes:
     return json.dumps(header, sort_keys=True, separators=(',', ':')).encode('utf-8')
 
 
-def create_key_envelope(password: str, dek: bytes) -> bytes:
+def create_key_envelope(password: str, dek: bytes, version: int | None = None) -> bytes:
+    """A fresh envelope for dek. It keeps the vault's current version (never downgrades)."""
     salt = secrets.token_bytes(KEK_SALT_SIZE)
-    header = key_envelope_header(salt)
+    header = key_envelope_header(salt, version=version or current_envelope_version() or KEY_ENVELOPE_VERSION)
     kek = derive_kek(password, salt)
     wrapped = wrap_dek(dek, kek, key_envelope_aad(header))
     envelope = dict(header)
@@ -1354,7 +1382,7 @@ def create_key_envelope(password: str, dek: bytes) -> bytes:
 def read_key_envelope(password: str) -> bytes:
     with open(KEY_ENVELOPE_PATH, 'r', encoding='utf-8') as envelope_file:
         envelope = json.load(envelope_file)
-    if envelope.get("magic") != KEY_ENVELOPE_MAGIC or envelope.get("version") != KEY_ENVELOPE_VERSION:
+    if envelope.get("magic") != KEY_ENVELOPE_MAGIC or envelope.get("version") not in KEY_ENVELOPE_VERSIONS:
         raise ValueError("Unsupported key envelope")
     if envelope.get("kdf") != "argon2id":
         raise ValueError("Unsupported key derivation function")
@@ -1368,7 +1396,8 @@ def read_key_envelope(password: str) -> bytes:
     if len(salt) != KEK_SALT_SIZE:
         raise ValueError("Invalid key envelope salt")
     header = key_envelope_header(
-        salt, time_cost=time_cost, memory_cost=memory_cost, parallelism=parallelism
+        salt, time_cost=time_cost, memory_cost=memory_cost, parallelism=parallelism,
+        version=envelope["version"]
     )
     kek = derive_kek(
         password, salt, time_cost=time_cost, memory_cost=memory_cost,
@@ -2144,6 +2173,9 @@ def migrate_vault_to_v3(password: str, *, _fault_at: str | None = None, rekey: b
     fresh data key, which makes every older copy of its ciphertext unusable.
     """
     global ACTIVE_DEK, ACTIVE_FERNET, MIGRATION_IN_PROGRESS
+    if large_files_enabled():
+        # This rewrite only knows whole-file payloads; large files are stored as parts.
+        raise ValueError("This vault stores large files. Rotate its data key in the browser (Settings › Maintenance).")
     source_version = active_vault_format_version()
     if source_version not in ((1, 2, 3) if rekey else (1, 2)):
         raise ValueError("No v1 or v2 vault is active")
@@ -2547,16 +2579,22 @@ def canonical_envelope_bytes(fields) -> bytes:
         wrapped = base64.b64decode(fields["wrapped_dek"], validate=True)
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError("Invalid key envelope") from exc
-    if (fields.get("magic") != KEY_ENVELOPE_MAGIC or fields.get("version") != KEY_ENVELOPE_VERSION
+    version = fields.get("version")
+    if (fields.get("magic") != KEY_ENVELOPE_MAGIC or type(version) is not int or version not in KEY_ENVELOPE_VERSIONS
             or fields.get("kdf") != "argon2id"):
         raise ValueError("Unsupported key envelope")
+    current = current_envelope_version()
+    if current is not None and version < current:
+        # Going back to version 1 would let older releases open a vault whose large files they cannot handle.
+        raise ValueError("This vault stores large files; its key envelope cannot return to version 1")
     if not (1 <= time_cost <= 10 and 8192 <= memory_cost <= 1048576 and 1 <= parallelism <= 16):
         raise ValueError("Unsafe key derivation parameters")
     if (time_cost, memory_cost, parallelism) < (ARGON2_TIME_COST, ARGON2_MEMORY_COST, ARGON2_PARALLELISM):
         raise ValueError("Key derivation parameters are weaker than the CryptHaven minimum")
     if len(salt) != KEK_SALT_SIZE or len(wrapped) != NONCE_SIZE + DEK_SIZE + 16:
         raise ValueError("Invalid key envelope")
-    envelope = dict(key_envelope_header(salt, time_cost=time_cost, memory_cost=memory_cost, parallelism=parallelism))
+    envelope = dict(key_envelope_header(salt, time_cost=time_cost, memory_cost=memory_cost, parallelism=parallelism,
+                                        version=version))
     envelope["wrapped_dek"] = base64.b64encode(wrapped).decode('ascii')
     return (json.dumps(envelope, sort_keys=True, indent=2) + "\n").encode('utf-8')
 
@@ -2564,6 +2602,28 @@ def canonical_envelope_bytes(fields) -> bytes:
 def require_v3_ciphertext(data: bytes, what: str):
     if len(data) < 1 + NONCE_SIZE + 16 or data[:1] != b'\x03':
         raise ValueError(f"{what} must be v3 AES-256-GCM ciphertext")
+
+
+class InsufficientStorage(Exception):
+    """A write would leave too little free space on the vault's drive."""
+
+
+def ensure_free_space(incoming: int):
+    """Refuse a write that would leave less than MIN_FREE_BYTES free, so the index can always be saved."""
+    try:
+        free = shutil.disk_usage(VAULT_FOLDER).free
+    except OSError:
+        return
+    if free - incoming < MIN_FREE_BYTES:
+        raise InsufficientStorage(
+            f"Not enough free space on the vault's drive: {free // (1024 * 1024)} MB free, "
+            f"and CryptHaven keeps at least {MIN_FREE_BYTES // (1024 * 1024)} MB free.")
+
+
+def require_part_capability(identifier: str):
+    """Part files exist only in vaults whose envelope marks them (older releases cannot open those)."""
+    if PART_ID_RE.fullmatch(identifier) and not large_files_enabled():
+        raise PermissionError("This vault is not set up for large files yet.")
 
 
 def index_etag() -> str:
@@ -2682,12 +2742,30 @@ def abort_rewrite():
             _safe_remove_tree(_migration_paths(token)["stage"])
 
 
-def stage_rewrite_blob(token: str, identifier: str, data: bytes):
+def data_folder_bytes() -> int:
+    """Total size of the files in the data folder (a key rotation stages a full copy)."""
+    total = 0
+    if os.path.isdir(DATA_DIR):
+        for entry in os.scandir(DATA_DIR):
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    total += entry.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def stage_rewrite_blob(token: str, identifier: str, data: bytes) -> str:
+    """Stage one re-encrypted payload; returns the SHA-256 of the copy read back from disk."""
     if not token or token != REWRITE_STATE.get("token"):
         raise ValueError("No such rewrite in progress")
     require_v3_ciphertext(data, "Staged payload")
-    atomic_write(safe_child_path(rewrite_stage_dir(token), validate_encrypted_id(identifier)), data)
+    ensure_free_space(len(data))
+    target = safe_child_path(rewrite_stage_dir(token), validate_encrypted_id(identifier))
+    atomic_write(target, data)
     REWRITE_STATE["touched"] = time.time()
+    with open(target, 'rb') as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
 
 
 def commit_rewrite(token: str, index_bytes: bytes, envelope_fields, verifier: str, *, _fault_at: str | None = None) -> int:
@@ -3135,6 +3213,9 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
             'data_bytes': scan['bytes'] if scan else None,
             'data_files': scan['files'] if scan else None,
             'free_disk_bytes': free_disk,
+            'min_free_bytes': MIN_FREE_BYTES,
+            'large_files': large_files_enabled(),
+            'envelope_version': current_envelope_version(),
             'kdf': public_kdf_parameters(),
         }
 
@@ -3241,7 +3322,8 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
             abort_rewrite()  # the browser doing the rewrite went away
             rewriting = False
         if rewriting and not path.startswith('/api/vault/rewrite/'):
-            if path in {'/api/vault/index', '/api/vault/delete', '/api/vault/quarantine', '/api/vault/password'} or path.startswith('/api/vault/blob/'):
+            if path in {'/api/vault/index', '/api/vault/delete', '/api/vault/quarantine', '/api/vault/password',
+                        '/api/vault/upgrade'} or path.startswith('/api/vault/blob/'):
                 self.send_json({'success': False, 'error': 'The vault is being re-encrypted. Try again when it finishes.'}, status=409)
                 return
 
@@ -3263,12 +3345,17 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
                     raise PermissionError('Migrate this legacy vault before making changes.')
                 identifier = self.route_id('/api/vault/blob/', path)
                 require_v3_ciphertext(self.body, "Payload")
+                require_part_capability(identifier)
                 target = safe_vault_path(identifier)
                 if os.path.exists(target):
                     self.send_json({'success': False, 'error': 'Identifier already exists'}, status=409)
                     return
+                ensure_free_space(len(self.body))
                 atomic_write(target, self.body)
-                self.send_json({'success': True, 'id': identifier})
+                # Read the file back so the browser can confirm the stored bytes are exactly what it sent.
+                with open(target, 'rb') as handle:
+                    stored = hashlib.sha256(handle.read()).hexdigest()
+                self.send_json({'success': True, 'id': identifier, 'sha256': stored})
                 return
 
             if path == '/api/vault/delete':
@@ -3336,7 +3423,45 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
                 self.send_json({'success': True})
                 return
 
+            if path == '/api/vault/upgrade':
+                # One-way: re-wrap the same data key in a version 2 envelope so this vault can
+                # store large files as parts. Releases before 0.3.5 can no longer unlock it.
+                allowed, remaining_sec = self.check_rate_limit(client_ip)
+                if not allowed:
+                    self.send_json({'success': False, 'error': f'Too many failed attempts. Try again in {remaining_sec} seconds.'}, status=429)
+                    return
+                data = self.json_body()
+                if data.get('feature') != 'large-files':
+                    raise ValueError('Unknown upgrade')
+                if not token_matches_verifier(str(data.get('old_token', ''))):
+                    self.record_failed_login(client_ip)
+                    self.send_json({'success': False, 'error': 'That password is not correct.'}, status=403)
+                    return
+                if vault_state() != 'v3' or current_envelope_version() is None:
+                    raise PermissionError('Only a current (v3) vault can store large files.')
+                if large_files_enabled():
+                    self.send_json({'success': True, 'already': True})
+                    return
+                envelope_bytes = canonical_envelope_bytes(data.get('envelope'))
+                if json.loads(envelope_bytes)['version'] != LARGE_FILES_ENVELOPE_VERSION:
+                    raise ValueError('The upgraded key envelope must be version 2')
+                verifier = str(data.get('verifier', ''))
+                if not re.fullmatch(r"[0-9a-f]{64}", verifier):
+                    raise ValueError('Invalid verifier')
+                with VAULT_OPERATION_LOCK:
+                    # The previous envelope stays in a recovery bundle.
+                    create_recovery_bundle('large-files')
+                    atomic_write(KEY_ENVELOPE_PATH, envelope_bytes)
+                    write_auth_record(verifier)
+                current = ACTIVE_SESSIONS.get(self.auth_session_token)
+                ACTIVE_SESSIONS.clear()
+                if current:
+                    ACTIVE_SESSIONS[self.auth_session_token] = current
+                self.send_json({'success': True})
+                return
+
             if path == '/api/vault/rewrite/begin':
+                ensure_free_space(data_folder_bytes())
                 self.send_json({'success': True, 'token': begin_rewrite()})
                 return
 
@@ -3344,8 +3469,8 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
                 parts = path[len('/api/vault/rewrite/'):].split('/')
                 token = parts[0] if parts else ''
                 if len(parts) == 3 and parts[1] == 'blob' and self.command == 'PUT':
-                    stage_rewrite_blob(token, validate_encrypted_id(urllib.parse.unquote(parts[2])), self.body)
-                    self.send_json({'success': True})
+                    stored = stage_rewrite_blob(token, validate_encrypted_id(urllib.parse.unquote(parts[2])), self.body)
+                    self.send_json({'success': True, 'sha256': stored})
                     return
                 if len(parts) == 2 and parts[1] == 'commit':
                     data = self.json_body()
@@ -3382,6 +3507,9 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
                 print("--- RECEIVED REMOTE SHUTDOWN COMMAND ---")
                 self.send_json({'success': True, 'message': 'PC shutting down in 5 seconds...'})
                 return
+        except InsufficientStorage as exc:
+            self.send_json({'success': False, 'error': str(exc), 'insufficient_storage': True}, status=507)
+            return
         except PermissionError as exc:
             self.send_json({'success': False, 'error': str(exc)}, status=403)
             return

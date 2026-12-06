@@ -107,8 +107,11 @@
       salt: e.salt, time_cost: e.time_cost, version: e.version });
   }
 
+  // Version 2 is the same envelope; it marks a vault that may store large media
+  // as parts, which releases before 0.3.5 refuse to unlock.
+  const ENVELOPE_VERSIONS = [1, 2];
   function checkEnvelope(e) {
-    if (!e || e.magic !== ENVELOPE_MAGIC || e.version !== 1 || e.kdf !== 'argon2id') throw new Error('Unsupported key envelope');
+    if (!e || e.magic !== ENVELOPE_MAGIC || !ENVELOPE_VERSIONS.includes(e.version) || e.kdf !== 'argon2id') throw new Error('Unsupported key envelope');
     checkArgonParams(e);
     if (fromB64(e.salt).length !== 32) throw new Error('Invalid key envelope');
   }
@@ -132,9 +135,10 @@
   }
 
   /** Build a fresh envelope for dekRaw under password. Returns { envelope, token, verifier }. */
-  async function createEnvelope(password, dekRaw, params = DEFAULT_KDF) {
+  async function createEnvelope(password, dekRaw, params = DEFAULT_KDF, version = 1) {
+    if (!ENVELOPE_VERSIONS.includes(version)) throw new Error('Unsupported key envelope version');
     const salt = randomBytes(32);
-    const header = { magic: ENVELOPE_MAGIC, version: 1, kdf: 'argon2id', time_cost: params.time_cost,
+    const header = { magic: ENVELOPE_MAGIC, version, kdf: 'argon2id', time_cost: params.time_cost,
       memory_cost: params.memory_cost, parallelism: params.parallelism, salt: toB64(salt) };
     const kek = await deriveMaterial(password, { kind: 'argon2id', ...header });
     try {
@@ -239,11 +243,36 @@
 
   function newId(prefix, bytes) { return `${prefix}${toHex(randomBytes(bytes))}.enc`; }
 
+  // ── large media stored as parts (envelope version 2 vaults) ──────────────
+  // A parted item has no file under its own enc_id. Its index entry records
+  // { parts: n, part_size }, and part i is a v3 payload stored as
+  // enc_<32 hex>.p<i, 5 digits>.enc. Each part's associated data names the item,
+  // the part's position and the part count, so parts cannot be swapped between
+  // items, reordered or dropped without failing authentication.
+  const PART_SIZE = 16 * 1024 * 1024;
+  const MAX_PARTS = 99999;
+  const PARTED_ID_RE = /^enc_[0-9a-f]{32}\.enc$/;
+  const isParted = (item) => Boolean(item) && item.parts !== undefined;
+  function checkParted(item) {
+    if (!PARTED_ID_RE.test(item.enc_id) || !Number.isInteger(item.parts) || item.parts < 1 || item.parts > MAX_PARTS ||
+        !Number.isInteger(item.part_size) || item.part_size < 1024 * 1024 || item.part_size > 64 * 1024 * 1024 ||
+        !Number.isInteger(item.size) || item.size > item.parts * item.part_size || item.size <= (item.parts - 1) * item.part_size) {
+      throw new Error('This item’s part list is damaged');
+    }
+  }
+  const partId = (encId, i) => `${encId.slice(0, -4)}.p${String(i).padStart(5, '0')}.enc`;
+  const partContext = (encId, i, n) => `media:${encId}#${i}/${n}`;
+  function partIds(item) {
+    checkParted(item);
+    return Array.from({ length: item.parts }, (_, i) => partId(item.enc_id, i));
+  }
+
   const api = {
     toB64, fromB64, toHex, sha256, randomBytes, wipe, concat,
     deriveMaterial, authToken, verifierFor, createEnvelope, unwrapEnvelope, unwrapLegacyDek,
     importDek, fernetKeys, fernetDecrypt, decrypt, encrypt, decryptIndex, encryptIndex, sanitizeIndex,
     canonicalHeader, newId, DEFAULT_KDF,
+    PART_SIZE, MAX_PARTS, isParted, checkParted, partId, partContext, partIds,
     setArgonImpl(fn) { argonImpl = fn; },
   };
   root.CHVault = api;

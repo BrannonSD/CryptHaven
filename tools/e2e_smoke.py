@@ -12,10 +12,13 @@ Requires: pip install playwright (Edge is used through channel="msedge";
 WebKit needs `playwright install webkit`).
 """
 import argparse
+import hashlib
 import io
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 
@@ -373,6 +376,194 @@ def live_upload_pair(out):
     return jpg, mov
 
 
+PART_SIZE = 16 * 1024 * 1024
+PLAYING = """() => { const v = document.querySelector('.viewer .slide[data-active="true"] .player video'); return Boolean(v && v.readyState >= 2 && v.currentTime > 0.3); }"""
+
+
+def big_video(out):
+    """A real H.264 MP4 over 64 MB, so it is stored as 16 MB parts; None without ffmpeg."""
+    ffmpeg = next((c for c in (shutil.which("ffmpeg"), r"C:\ffmpeg\bin\ffmpeg.exe") if c and os.path.isfile(c)), None)
+    if not ffmpeg:
+        return None
+    path = os.path.join(out, "e2e-big.mp4")
+    subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30", "-t", "24",
+                    "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "26M", "-minrate", "26M",
+                    "-maxrate", "26M", "-bufsize", "26M", "-x264-params", "nal-hrd=cbr", "-movflags", "+faststart", path], check=True)
+    target = 70 * 1024 * 1024
+    size = os.path.getsize(path)
+    if size < target:   # a top-level 'free' box, which players skip
+        with open(path, "ab") as handle:
+            handle.write((target - size).to_bytes(4, "big") + b"free" + bytes(target - size - 8))
+    return path
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def part_files(page):
+    inventory = page.evaluate("() => fetch('/api/vault/inventory').then((r) => r.json())")
+    return [f for f in inventory["files"] if re.fullmatch(r"enc_[0-9a-f]{32}\.p[0-9]{5}\.enc", f["id"])]
+
+
+def play_large_video(s, digest, label):
+    """Open the first 'e2e-big' result, play it, seek into its last parts and (when downloads are on) check its bytes."""
+    page = s.page
+    search_for(page, "e2e-big")
+    page.locator(PHOTO_TILE).first.click()
+    page.wait_for_function(PLAYING, timeout=180000)
+    info = page.evaluate("""async () => {
+        const v = document.querySelector('.viewer .slide[data-active="true"] .player video');
+        const seeked = new Promise((resolve) => v.addEventListener('seeked', resolve, { once: true }));
+        v.currentTime = v.duration * 0.85;
+        await seeked;
+        return { t: v.currentTime, d: v.duration };
+    }""")
+    assert info["d"] > 20 and abs(info["t"] - info["d"] * 0.85) < 1.0, f"seek into the last parts failed: {info}"
+    page.wait_for_function(PLAYING, timeout=15000)
+    note = f"played and seeked to {info['t']:.1f}s of {info['d']:.1f}s"
+    if page.evaluate("() => fetch('/api/session').then((r) => r.json()).then((x) => x.allow_downloads)"):
+        with page.expect_download(timeout=180000) as download:
+            page.locator(".viewer button[aria-label='Download original']").click()
+        assert sha256_file(download.value.path()) == digest, "the downloaded original differs from the uploaded file"
+        note += "; the downloaded original is byte-identical (SHA-256)"
+    s.step(f"{label}: {note}")
+    page.keyboard.press("Escape")
+    expect(page.locator(".viewer")).to_have_count(0)
+    clear_search(page)
+
+
+def allow_large_files(s):
+    """Settings › Security › Allow large files (the one-way key envelope upgrade), unless it is already on."""
+    page = s.page
+    if page.evaluate("() => fetch('/api/session').then((r) => r.json()).then((x) => x.large_files)"):
+        s.step("large files already allowed in this vault")
+        return
+    open_settings(page)
+    settings_dialog = page.locator("dialog[open]").first
+    settings_dialog.locator(".nav-item", has_text="Security").click()
+    settings_dialog.locator("button", has_text="Allow large files").click()
+    upgrade = page.locator("dialog[open]").last
+    upgrade.locator(".dlg-foot button", has_text="Allow large files").click()
+    expect(upgrade.locator(".hint", has_text="current backup")).to_be_visible()   # refuses without the backup check
+    upgrade.locator("input[type=checkbox]").check()
+    upgrade.locator("input[type=password]").fill(s.password.decode("utf-8"))
+    s.shot("17-allow-large-files")
+    upgrade.locator(".dlg-foot button", has_text="Allow large files").click()
+    expect(page.locator(".toast", has_text="Large files are on")).to_be_visible(timeout=60000)
+    expect(settings_dialog.locator(".badge", has_text="On")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    if page.evaluate("document.body.classList.contains('drawer-open')"):
+        page.keyboard.press("Escape")   # the phone layout opened the drawer to reach Settings
+    session = page.evaluate("() => fetch('/api/session').then((r) => r.json())")
+    assert session["large_files"] and session["envelope_version"] == 2, session
+    s.step("allowed large files: key envelope is now version 2, so releases before 0.3.5 cannot open this vault")
+
+
+def large_files_phone(s):
+    """On the phone layout: upload one large video as parts, open it (decrypted part by part) and delete it."""
+    page = s.page
+    big = big_video(s.out)
+    if not big:
+        s.step("large files: skipped (no ffmpeg to make a test video)")
+        return
+    phone = os.path.join(s.out, "e2e-big-phone.mp4")
+    shutil.copyfile(big, phone)
+    parts = -(-os.path.getsize(phone) // PART_SIZE)
+    allow_large_files(s)
+    before = len(part_files(page))
+    expect(page.locator(".uploads")).to_have_count(0, timeout=10000)
+    page.set_input_files("#file-input", phone)
+    expect(page.locator(".uploads li.done")).to_have_count(1, timeout=300000)
+    assert len(part_files(page)) == before + parts
+    s.step(f"phone: uploaded a {os.path.getsize(phone) / 2**20:.0f} MB video as {parts} encrypted parts")
+    expect(page.locator(".uploads")).to_have_count(0, timeout=10000)
+    search_for(page, "e2e-big-phone")
+    page.locator(PHOTO_TILE).first.click()
+    # The player appears only once every part is decrypted; this WebKit build may then lack an H.264 decoder.
+    page.wait_for_function("""() => {
+        const v = document.querySelector('.viewer .slide[data-active="true"] .player video');
+        const failed = [...document.querySelectorAll('.viewer .slide[data-active="true"] .state')].some((n) => /can.t play/.test(n.textContent));
+        return (v && v.readyState >= 2) || failed;
+    }""", timeout=180000)
+    plays = page.locator(".viewer .slide[data-active='true'] .player video").count() > 0
+    s.step("phone: large video decrypted part by part " + ("and playing" if plays else "(this WebKit build cannot decode H.264; the player says so)"))
+    page.locator(".viewer button[aria-label='Delete']").click()
+    page.locator("dialog[open]").last.locator(".dlg-foot button", has_text="Delete").click()
+    expect(page.locator(".viewer")).to_have_count(0, timeout=30000)
+    clear_search(page)
+    assert len(part_files(page)) == before, "deleting the large video left part files behind"
+    s.step("phone: deleted the large video, its parts went with it")
+
+
+def large_files(s):
+    """Allow large files, upload two copies of a ~75 MB video as parts, then play, scan, rotate and delete them."""
+    page = s.page
+    big = big_video(s.out)
+    if not big:
+        s.step("large files: skipped (no ffmpeg to make a test video)")
+        return
+    copy = os.path.join(s.out, "e2e-big-2.mp4")
+    shutil.copyfile(big, copy)
+    digest, size = sha256_file(big), os.path.getsize(big)
+    parts = -(-size // PART_SIZE)
+    password = s.password.decode("utf-8")
+    allow_large_files(s)
+
+    expect(page.locator(".uploads")).to_have_count(0, timeout=10000)
+    page.set_input_files("#file-input", [big, copy])
+    expect(page.locator(".uploads li")).to_have_count(2)
+    expect(page.locator(".uploads li.done")).to_have_count(2, timeout=300000)
+    found = part_files(page)
+    assert len(found) == 2 * parts, f"expected {2 * parts} part files, found {len(found)}"
+    assert all(f["format"] == 3 and f["size"] <= PART_SIZE + 29 for f in found), found
+    s.step(f"uploaded two {size / 2**20:.0f} MB videos at once: {len(found)} encrypted parts of at most 16 MB each")
+
+    play_large_video(s, digest, "large video")
+    s.shot("18-large-video")
+
+    open_settings(page)
+    dialog = page.locator("dialog[open]")
+    dialog.locator(".nav-item", has_text="Maintenance").click()
+    dialog.locator("button", has_text="Run integrity scan").click()
+    expect(dialog.locator(".badge", has_text="Healthy")).to_be_visible(timeout=60000)
+    dialog.locator("button", has_text="Find duplicates").click()
+    expect(dialog.locator(".dup-item[title='e2e-big-2.mp4']")).to_be_visible(timeout=300000)
+    s.step("integrity scan healthy with parts; duplicates scan matched the two large copies")
+    key_card = dialog.locator(".card", has_text="Rotate data key")
+    key_card.locator("input[type=password]").fill(password)
+    key_card.locator("button", has_text="Rotate data key").click()
+    page.locator("dialog[open]").last.locator(".dlg-foot button", has_text="Rotate key").click()
+    expect(page.locator(".toast", has_text="re-encrypted under a new key")).to_be_visible(timeout=600000)
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog[open]")).to_have_count(0)
+    session = page.evaluate("() => fetch('/api/session').then((r) => r.json())")
+    assert session["envelope_version"] == 2, session
+    assert len(part_files(page)) == 2 * parts
+    s.step("rotated the data key: every part re-encrypted, envelope still version 2")
+    play_large_video(s, digest, "large video after key rotation")
+
+    search_for(page, "e2e-big")
+    page.locator(PHOTO_TILE).first.click()
+    for _ in range(2):
+        expect(page.locator(".viewer .vbar .title b")).to_have_text(re.compile(r"e2e-big"), timeout=15000)
+        title = page.locator(".viewer .vbar .title b").inner_text()
+        page.locator(".viewer button[aria-label='Delete']").click()
+        page.locator("dialog[open]").last.locator(".dlg-foot button", has_text="Delete").click()
+        # The viewer moves on to the other copy, or closes after the last one.
+        page.wait_for_function("(t) => { const b = document.querySelector('.viewer .vbar .title b'); return !b || b.textContent !== t; }",
+                               arg=title, timeout=30000)
+    expect(page.locator(".viewer")).to_have_count(0, timeout=10000)
+    clear_search(page)
+    assert not part_files(page), "deleting the large videos left part files behind"
+    s.step("deleted both large videos: no part files left")
+
+
 def selection_and_mutations(s, base):
     page = s.page
     page.click("#select-btn")
@@ -569,6 +760,7 @@ def run(browser_name, base, password, out, mutations):
             live_photos(s)
             if mutations:
                 selection_and_mutations(s, base)
+                large_files_phone(s) if mobile else large_files(s)
             settings(s, run_duplicates=not mobile)
             lock(s)
             ok = not s.problems

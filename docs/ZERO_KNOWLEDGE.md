@@ -14,6 +14,13 @@ The vault format is the same context-bound v3 format that v0.3.0 introduced:
 | `vault_index.json` | The file list (names, folders, dates, favourites, Live Photo links), AES-256-GCM under the DEK, with AAD `CryptHaven:v3:index`. |
 | `data/enc_*.enc` | Each photo, video and thumbnail, AES-256-GCM under the DEK, with AAD `CryptHaven:v3:media:<id>` or `…:thumb:<id>`. |
 | `vault_auth.json` | **New.** `SHA-256(token)` and a fingerprint of the KDF salt (see below). It contains no key material. |
+| `data/enc_<id>.pNNNNN.enc` | **v0.3.5, large files only.** Part `NNNNN` of a photo or video over 64 MB, in 16 MB parts, AES-256-GCM under the DEK, with AAD `CryptHaven:v3:media:enc_<id>.enc#<part>/<parts>`. |
+
+### Large files (v0.3.5)
+
+A large item has no file under its own `enc_id`. Its index entry records `parts` and `part_size`, and each part is an ordinary v3 payload. The AAD names the item, the part's position and the part count, so parts cannot be swapped between items, reordered or dropped without failing authentication. The browser reads, encrypts and uploads one part at a time, and plays a large video by decrypting its parts one at a time into a Blob. The item enters the index only after every part is stored. The server reads each stored file back and returns its SHA-256, and the upload counts only if that matches what the browser sent.
+
+Allowing large files re-wraps the same DEK in a key envelope with `"version": 2`; nothing is re-encrypted. Every release before 0.3.5 refuses that envelope ("Unsupported key envelope" in 0.3.3 and 0.3.4, "Invalid Passcode" in 0.3.0 to 0.3.2), so no release that does not understand parts can open the vault and clean up or re-key them. The version is in the wrap's associated data, so editing it back to 1 only breaks the envelope. The step is one-way: the server refuses a version 1 envelope from then on, and the previous envelope is kept in `vault_recovery/large-files-*`.
 
 The browser engine and the Python reference implementation produce byte-identical results in both directions. `test_browser_crypto.py` runs the browser engine under Node against Python-generated vectors, and the reverse.
 
