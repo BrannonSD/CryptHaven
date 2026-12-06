@@ -1,6 +1,30 @@
 # Changelog
 
-## Unreleased
+## v0.3.5-alpha - unreleased
+
+### Large files
+
+- **No 128 MB limit.** Once you allow large files (Settings › Security, or when you first upload one), photos and videos over 64 MB are encrypted and stored as 16 MB parts.
+  - The browser reads, encrypts and uploads one part at a time, so memory use stays small at any size.
+  - Every request stays well under Cloudflare's 100 MB limit, so large files also upload through remote access.
+  - Each part's encryption names its item, position and count, so parts cannot be swapped, reordered or dropped without failing authentication.
+  - The item joins the library only after every part is stored.
+  - A failed upload removes its parts. If the page closes mid-upload, the leftover parts appear in the integrity scan as unindexed files.
+- **Playback, download and maintenance** handle parts:
+  - A large video is decrypted part by part into a Blob and plays and seeks normally.
+  - Download original works for large items.
+  - The integrity scan checks every part, and duplicates compare large items part by part.
+  - Key rotation re-encrypts every part.
+  - Deleting an item removes all its parts.
+- **One-way, and gated against older releases.** Allowing large files re-wraps the same data key in a version 2 key envelope; nothing is re-encrypted.
+  - Every earlier release refuses that envelope and changes nothing. This was verified by running the real 0.3.0, 0.3.1, 0.3.2, 0.3.3 and 0.3.4 code against an upgraded vault.
+  - The server refuses any later envelope with version 1, and the previous envelope is kept in a recovery bundle.
+  - `remote_vault.ps1 start` refuses an upgraded vault if its configured EXE is older than 0.3.5.
+
+### Robustness
+
+- **Stored copies are confirmed.** The PC reads back every file it stores, including key-rotation staging, and returns its SHA-256. The upload or rotation counts only if that matches what the browser sent.
+- **Free-space reserve.** Writes that would leave less than 1 GB free on the vault's drive are refused (`CRYPTHAVEN_MIN_FREE_MB`), so the index can always be saved. Key rotation checks for room for its full staged copy before it starts.
 
 ### Fixes
 

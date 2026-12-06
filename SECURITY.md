@@ -15,7 +15,7 @@ CryptHaven v0.3.3 moves all vault cryptography into the browser. The local serve
 ### At rest (format unchanged since v0.3.0)
 
 - **Encryption.** AES-256-GCM for the index, media and thumbnails. Associated data binds each ciphertext to its role and identifier (`CryptHaven:v3:<context>`).
-- **Key wrapping.** A versioned key envelope wraps a random 256-bit DEK under an Argon2id-derived KEK (time_cost=3, memory_cost=64 MiB, parallelism=4, 256-bit salt). A password change re-wraps the DEK without re-encrypting media.
+- **Key wrapping.** A versioned key envelope wraps a random 256-bit DEK under an Argon2id-derived KEK (time_cost=3, memory_cost=64 MiB, parallelism=4, 256-bit salt). A password change re-wraps the DEK without re-encrypting media. Envelope version 2 (v0.3.5+) is the same wrap; it marks a vault that may store large media as parts, and every earlier release refuses to unlock it. The version is part of the wrap's associated data, so it cannot be edited back to 1.
 - **Legacy formats.** v0.1.x vaults (Fernet: AES-128-CBC + HMAC-SHA256, PBKDF2) and v0.2.x vaults (AES-GCM without context binding) remain readable. Both can be migrated to v3 from the browser.
 
 ### In the browser
