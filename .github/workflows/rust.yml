@@ -1,0 +1,60 @@
+name: rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    name: Rust server (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable && rustc --version
+
+      - name: Unit tests
+        run: cargo test --locked
+
+      - name: Release build
+        run: cargo build --release --locked && ls -l target/release/
+
+      - name: TLS self-test (all three modes, ML-DSA and hybrid key exchange)
+        run: ./target/release/crypthaven --self-test
+
+      - name: API smoke test against a throwaway vault
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d)"
+          export CRYPTHAVEN_TLS_DIR="$work/tls" CRYPTHAVEN_HTTPS_PORT=28443 CRYPTHAVEN_PORT=28080
+          ./target/release/crypthaven --vault-dir "$work/vault" --no-browser --loopback-only > "$work/out.log" 2>&1 &
+          pid=$!
+          for i in $(seq 1 60); do curl -sk https://127.0.0.1:28443/api/tls_status > "$work/tls.json" && break; sleep 0.5; done
+          cat "$work/tls.json"; echo
+          grep -q '"server_tls_mode":"hybrid"' "$work/tls.json"
+          curl -sk https://127.0.0.1:28443/api/vault/public | tee "$work/public.json"; echo
+          grep -q '"state":"empty"' "$work/public.json"
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://127.0.0.1:28443/api/vault/index)" = 401
+          test "$(curl -sk -o /dev/null -w '%{http_code}' -H 'Host: attacker.example' https://127.0.0.1:28443/)" = 421
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:28080/)" = 307
+          kill "$pid"; cat "$work/out.log"
