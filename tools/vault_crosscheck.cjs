@@ -27,7 +27,7 @@ async function rejects(fn) { try { await fn(); return false; } catch (e) { retur
   const dek = await V.unwrapEnvelope(vec.v3.envelope, material);
   ok('envelope_unwraps_to_python_dek', V.toHex(dek) === vec.v3.dek_hex);
   const aes = await V.importDek(dek);
-  const keys = { aes, fernet: null, allowV2: false };
+  const keys = { aes, allowV2: false };
   for (const p of vec.v3.payloads) {
     const plain = await V.decrypt(V.fromB64(p.ciphertext), p.context, keys);
     ok(`v3_decrypt_${p.context}`, V.toB64(plain) === p.plaintext);
@@ -54,18 +54,13 @@ async function rejects(fn) { try { await fn(); return false; } catch (e) { retur
   const dek2 = await V.unwrapLegacyDek(vec.v2.wrapped_dek, m2);
   ok('v2_dek_matches_python', V.toHex(dek2) === vec.v2.dek_hex);
   const aes2 = await V.importDek(dek2);
-  const v2plain = await V.decrypt(V.fromB64(vec.v2.payload), 'media:x', { aes: aes2, fernet: null, allowV2: true });
+  const v2plain = await V.decrypt(V.fromB64(vec.v2.payload), 'media:x', { aes: aes2, allowV2: true });
   ok('v2_decrypt', V.toB64(v2plain) === vec.v2.plaintext);
-  ok('v2_refused_when_sealed', await rejects(() => V.decrypt(V.fromB64(vec.v2.payload), 'media:x', { aes: aes2, fernet: null, allowV2: false })));
+  ok('v2_refused_when_sealed', await rejects(() => V.decrypt(V.fromB64(vec.v2.payload), 'media:x', { aes: aes2, allowV2: false })));
 
-  // v1: PBKDF2 + Fernet.
-  const m1 = await V.deriveMaterial(vec.password, vec.v1.kdf);
-  ok('v1_pbkdf2_matches_python', V.toHex(m1) === vec.v1.key_hex);
-  const fernet = await V.fernetKeys(m1);
-  const v1plain = await V.decrypt(new TextEncoder().encode(vec.v1.token), 'media:x', { aes: null, fernet, allowV2: false });
-  ok('v1_fernet_decrypt', new TextDecoder().decode(v1plain) === vec.v1.plaintext);
-  const badToken = vec.v1.token.slice(0, -6) + (vec.v1.token.slice(-6, -5) === 'A' ? 'B' : 'A') + vec.v1.token.slice(-5);
-  ok('v1_tamper_rejected', await rejects(() => V.decrypt(new TextEncoder().encode(badToken), 'media:x', { aes: null, fernet, allowV2: false })));
+  // v1 (PBKDF2 + Fernet) is no longer supported: its KDF and its tokens are refused.
+  ok('v1_kdf_refused', await rejects(() => V.deriveMaterial(vec.password, vec.v1.kdf)));
+  ok('v1_token_refused', await rejects(() => V.decrypt(new TextEncoder().encode(vec.v1.token), 'media:x', { aes: aes2, allowV2: true })));
 
   fs.writeFileSync(process.argv[3], JSON.stringify(out));
 })().catch((e) => { console.error(e); process.exit(1); });

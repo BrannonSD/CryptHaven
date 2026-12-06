@@ -85,7 +85,7 @@ Read the full design and its limits in **[docs/ZERO_KNOWLEDGE.md](docs/ZERO_KNOW
 | **Folders** | Nested folders with rename, move and delete (keep or remove the contents). The current folder expands in the sidebar, and subfolder chips sit above the grid. |
 | **Uploads** | Drag and drop or pick files. They are encrypted on your device, with per-file progress and batched index updates. |
 | **Large files** | Once you allow large files (Settings › Security), photos and videos over 64 MB are encrypted and stored as 16 MB parts, with no 128 MB limit. Each part is read back and confirmed on the PC before an upload counts. This is one-way: the vault then opens only in v0.3.5 or newer. |
-| **Maintenance** | Integrity scan, duplicate finder, migration of v1/v2 vaults, data-key rotation and password change. All of it runs in the browser. |
+| **Maintenance** | Integrity scan, duplicate finder, migration of older v2 vaults, data-key rotation and password change. All of it runs in the browser. |
 | **Phone friendly** | Installable as a home-screen app, safe-area aware, with a drawer sidebar, long-press selection and touch gestures throughout. |
 | **Light and dark** | Follows the system theme, or pick one in Settings. |
 
@@ -169,11 +169,12 @@ Use Python 3.15+ with OpenSSL 3.5+ for post-quantum key exchange. On older inter
 
 ## Upgrading
 
-v0.3.3 keeps the on-disk vault format and reads v1 (Fernet) and v2 (AES-GCM) vaults. What changes:
+v0.3.3 keeps the on-disk vault format and reads v2 (AES-GCM) vaults. What changes:
 
 - **First unlock on the PC.** As described above, this creates `vault_auth.json`. It holds only a SHA-256 hash of the sign-in token, nothing that can decrypt the vault.
 - **Certificate moved.** The TLS certificate and key move out of the vault folder into `%APPDATA%\CryptHaven\tls`. The private key is encrypted, and its passphrase is protected with Windows DPAPI. On first run, an existing `vault_cert.pem` and `vault_key.pem` are imported and then removed from the vault folder.
-- **Legacy vaults.** v1 vaults open read-only, and v2 vaults open normally. **Settings → Maintenance → Migrate to v3** re-encrypts everything in the browser and commits the result through a journaled swap on the server.
+- **Older vaults.** v2 vaults open normally. **Settings → Maintenance → Migrate to v3** re-encrypts everything in the browser and commits the result through a journaled swap on the server.
+- **v1 vaults are no longer supported (v0.3.5).** CryptHaven still recognises the original v0.1.x format (Fernet), but it refuses to open it and changes nothing in it.
 - **Locking.** Lock now signs out every device.
 - **Exports.** Downloading a selection builds the ZIP in the browser. The server cannot export plaintext.
 

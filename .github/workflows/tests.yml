@@ -65,4 +65,4 @@ jobs:
       - name: Unit tests
         run: |
           $env:CRYPTHAVEN_NODE = (Get-Command node).Source
-          python -m unittest -v test_security test_tls_policy test_hardening test_zero_knowledge test_browser_crypto test_launcher test_tunnel
+          python -m unittest -v test_security test_tls_policy test_hardening test_zero_knowledge test_browser_crypto test_launcher test_tunnel test_large_files

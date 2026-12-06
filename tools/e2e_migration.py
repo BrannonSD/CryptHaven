@@ -1,9 +1,13 @@
-"""Headless check of legacy vaults in the zero-knowledge client (synthetic vaults only).
+"""Headless check of older vaults in the zero-knowledge client (synthetic vaults only).
 
-Unlocks a v1 (Fernet) or v2 vault in the browser, views decrypted photos,
-migrates it to v3 inside the browser, unlocks again, then rotates the data key.
+Unlocks a v2 vault in the browser, views decrypted photos, migrates it to v3
+inside the browser, unlocks again, then rotates the data key.
+
+With --unsupported, checks that a v1 (Fernet) vault, which CryptHaven no longer
+opens, gets a clear message and no password form.
 
     python tools/e2e_migration.py --base-url https://127.0.0.1:28443 --password ... --out shots --label v2
+    python tools/e2e_migration.py --base-url https://127.0.0.1:28443 --password ... --out shots --label v1 --unsupported
 """
 import argparse
 import os
@@ -35,6 +39,7 @@ def main():
     parser.add_argument("--password", required=True)
     parser.add_argument("--out", required=True)
     parser.add_argument("--label", required=True)
+    parser.add_argument("--unsupported", action="store_true", help="expect the 'format no longer supported' screen")
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
     problems, steps = [], []
@@ -45,12 +50,19 @@ def main():
         page.on("pageerror", lambda e: problems.append(f"pageerror: {e}"))
         page.on("console", lambda m: problems.append(f"console: {m.text}") if m.type == "error" and "status of 4" not in m.text else None)
         try:
+            if args.unsupported:
+                page.goto(f"{args.base_url}/", wait_until="networkidle")
+                expect(page.locator("#login-error")).to_be_visible(timeout=15000)
+                expect(page.locator("#login-error")).to_contain_text("no longer opens")
+                expect(page.locator("#password")).to_be_hidden()
+                expect(page.locator("#submit")).to_be_hidden()
+                page.screenshot(path=os.path.join(args.out, f"{args.label}-unsupported.png"), caret="initial")
+                steps.append(f"{args.label}: refused with a clear message and no password form")
+                raise SystemExit
             unlock(page, args.base_url, args.password)
             tiles = page.locator(".tile[data-id]").count()
             page.wait_for_function("() => document.querySelectorAll('.tile img.loaded').length >= 6", timeout=30000)
             steps.append(f"{args.label}: unlocked in the browser, {tiles} items, thumbnails decrypted")
-            read_only = page.locator("#upload-btn").is_hidden()
-            steps.append(f"{args.label}: read-only before migration = {read_only}")
             page.locator(".tile[data-id]").first.click()
             expect(page.locator(".viewer .slide[data-active='true'] img.full.loaded")).to_be_visible(timeout=15000)
             page.screenshot(path=os.path.join(args.out, f"{args.label}-viewer.png"), caret="initial")
@@ -68,7 +80,7 @@ def main():
             expect(page.locator("#lock-screen")).to_be_visible(timeout=15000)
             unlock(page, args.base_url, args.password)
             page.wait_for_function("() => document.querySelectorAll('.tile img.loaded').length >= 6", timeout=30000)
-            assert page.locator("#upload-btn").is_visible(), "vault still read-only after migration"
+            assert page.locator("#upload-btn").is_visible(), "upload is not available after migration"
             steps.append(f"{args.label}: unlocks as v3 and is writable")
 
             dialog = maintenance(page)
@@ -85,6 +97,8 @@ def main():
             unlock(page, args.base_url, args.password)
             page.wait_for_function("() => document.querySelectorAll('.tile img.loaded').length >= 6", timeout=30000)
             steps.append(f"{args.label}: unlocks and decrypts after rotation")
+        except SystemExit:
+            pass
         except Exception as exc:
             problems.append(f"FAILED: {type(exc).__name__}: {str(exc).splitlines()[0][:300]}")
             page.screenshot(path=os.path.join(args.out, f"{args.label}-failure.png"), caret="initial")

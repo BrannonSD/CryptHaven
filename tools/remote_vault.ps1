@@ -197,6 +197,7 @@ pause
             'missing' { Fail "Vault folder not found: $vaultPath (is the drive connected?)" }
             'empty'   { Fail "That folder is empty. Create the vault on this PC first (open CryptHaven normally); remote access never creates vaults." }
             'other'   { Fail "That folder is not a CryptHaven vault: $vaultPath" }
+            'v1'      { Fail "That vault uses the original v1 (Fernet) format, which CryptHaven no longer opens: $vaultPath" }
         }
         # A vault that stores large files (key envelope version 2) opens only in 0.3.5 or newer.
         $envelopeVersion = try { [int](Get-Content -LiteralPath (Join-Path $vaultPath 'vault_key_envelope.json') -Raw | ConvertFrom-Json).version } catch { 1 }

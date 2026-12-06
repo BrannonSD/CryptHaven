@@ -24,10 +24,9 @@ Allowing large files re-wraps the same DEK in a key envelope with `"version": 2`
 
 The browser engine and the Python reference implementation produce byte-identical results in both directions. `test_browser_crypto.py` runs the browser engine under Node against Python-generated vectors, and the reverse.
 
-Legacy formats remain readable in the browser:
+The older v2 format (AES-GCM without context binding, with a separate wrapped DEK) remains readable in the browser and can be migrated to v3.
 
-- **v2:** AES-GCM without context binding, with a separate wrapped DEK.
-- **v1:** Fernet with a PBKDF2-SHA256 key, 100,000 iterations.
+The original v1 format (Fernet with a PBKDF2-SHA256 key) is no longer supported from v0.3.5. A v1 vault is still recognised, so it is never mistaken for an empty folder, but the browser, the launcher and `remote_vault.ps1` refuse it and change nothing in it.
 
 ## Signing in
 
@@ -66,7 +65,7 @@ New vaults are created the same way through `POST /api/vault/initialize`, also l
 - **Uploads.** The browser encrypts each file with a fresh random ID (`media:<id>`) and `PUT`s it to `/api/vault/blob/<id>`. Blobs are create-only, and the server accepts only data with the v3 header. A thumbnail is made from the decrypted image or video frame in a `<canvas>`, then encrypted the same way.
 - **Index changes** (moves, renames, favourites, deletes, uploads). These are a `PUT /api/vault/index` with `If-Match: <etag>`. A concurrent change from another device gets `409`. The browser reloads the index, re-applies its change and retries.
 - **Password change.** The browser re-wraps the same DEK under a new Argon2id key. It then sends `old_token` and the new envelope and verifier. The server checks `old_token`, keeps a recovery copy of the previous envelope, and ends every other session. No media is re-encrypted.
-- **Migration (v1/v2 → v3) and data-key rotation.**
+- **Migration (v2 → v3) and data-key rotation.**
   1. The browser opens a rewrite with `/api/vault/rewrite/begin`.
   2. It re-encrypts every payload under the new DEK and stages each one.
   3. It commits the new index, envelope and verifier together.
@@ -100,6 +99,6 @@ It cannot see file names, folder names, dates or favourites, because all of them
   - Setup and bootstrap rules.
   - The ciphertext-only store, ETag conflicts and password change.
   - Rewrites, with faults injected during the commit to prove the rollback.
-- **`test_browser_crypto.py`:** byte compatibility between the browser engine and Python for v3, v2 and v1, plus envelopes and tokens.
+- **`test_browser_crypto.py`:** byte compatibility between the browser engine and Python for v3 and v2, plus envelopes and tokens. It also checks that the browser refuses v1 key derivation and v1 (Fernet) payloads.
 - **`tools/e2e_smoke.py`** (Edge and WebKit, from source and from the EXE). It fails if the password appears in any request body, or if the server ever returns `image/*` or `video/*` content.
-- **`tools/e2e_migration.py`:** migrates v1 and v2 vaults to v3 and rotates the key in the browser, then confirms that only v3 data remains on disk.
+- **`tools/e2e_migration.py`:** migrates a v2 vault to v3 and rotates the key in the browser, then confirms that only v3 data remains on disk. With `--unsupported`, it checks that a v1 vault gets a clear refusal and no password form.

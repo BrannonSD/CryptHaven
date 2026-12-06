@@ -14,6 +14,7 @@ result is byte-for-byte what the application itself would produce.
                                     [--format v3|v2|v1] [--large-video-mb 100]
 """
 import argparse
+import base64
 import datetime
 import io
 import json
@@ -325,17 +326,18 @@ def write_v3(out, password, profile, large_video_mb, seed):
 
 
 def write_legacy(out, password, version, seed):
-    """Small v1 (Fernet) or v2 (AES-GCM, no context binding) vault for migration tests."""
-    from cryptography.fernet import Fernet
+    """Small v2 (AES-GCM, no context binding) vault for migration tests, or a v1
+    (Fernet) layout whose files are opaque stand-ins: CryptHaven no longer opens
+    v1, so a v1 folder only needs to be recognised and refused."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     rng = random.Random(seed)
     cs.set_vault_folder(out)
     items = []
     if version == "v1":
-        salt = secrets.token_bytes(16)
-        fernet = Fernet(cs.derive_key(password, salt))
-        encrypt = fernet.encrypt
-        cs.atomic_write(cs.SALT_PATH, salt)
+        cs.atomic_write(cs.SALT_PATH, secrets.token_bytes(16))
+
+        def encrypt(plaintext):
+            return b"gAAAAA" + base64.urlsafe_b64encode(secrets.token_bytes(len(plaintext) % 4096 + 64))
     else:
         salt = secrets.token_bytes(cs.KEK_SALT_SIZE)
         dek = cs.generate_dek()

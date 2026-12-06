@@ -68,6 +68,50 @@ class SetupTests(LiveServerCase):
         self.assertEqual(self.request("POST", "/login", json.dumps({"token": token}), {"Content-Type": "application/json"})[0], 200)
         self.assertIsNone(cs.ACTIVE_DEK)
 
+    def test_v1_fernet_vault_is_refused_and_never_changed(self):
+        # The original v1 layout: a PBKDF2 salt file and Fernet tokens. Support was
+        # removed in 0.3.5. Such a vault must be refused, never mistaken for a new one.
+        salt = secrets.token_bytes(16)
+        token = hashlib.sha256(b"known token").hexdigest()
+        files = {
+            "vault_salt.bin": salt,
+            "vault_index.json": b"gAAAAA" + base64.urlsafe_b64encode(secrets.token_bytes(96)),
+            os.path.join("data", "enc_" + "ab" * 16 + ".enc"): b"gAAAAA" + base64.urlsafe_b64encode(secrets.token_bytes(96)),
+            # A sign-in record that 0.3.3 to 0.3.5 wrote at this vault's first unlock.
+            "vault_auth.json": json.dumps({"version": cs.AUTH_RECORD_VERSION, "salt_fingerprint": cs.salt_fingerprint(salt),
+                                           "verifier": hashlib.sha256(bytes.fromhex(token)).hexdigest()}).encode(),
+        }
+        os.makedirs(os.path.join(self.temp_dir, "data"), exist_ok=True)
+        for name, data in files.items():
+            with open(os.path.join(self.temp_dir, name), "wb") as handle:
+                handle.write(data)
+
+        def snapshot():
+            found = {}
+            for root, _, names in os.walk(self.temp_dir):
+                for name in names:
+                    path = os.path.join(root, name)
+                    if "tls-store" not in os.path.relpath(path, self.temp_dir):
+                        with open(path, "rb") as handle:
+                            found[os.path.relpath(path, self.temp_dir)] = handle.read()
+            return found
+
+        before = snapshot()
+        self.assertEqual(cs.vault_metadata_state(self.temp_dir), "legacy")
+        self.assertTrue(cs.is_valid_vault(self.temp_dir))
+        status, _, body = self.request("GET", "/api/vault/public")
+        public = json.loads(body)
+        self.assertEqual((status, public["state"], public["kdf"], public["auth"]), (200, "v1", None, "none"))
+        self.assertIn("no longer opens", public["unsupported"])
+        self.assertEqual(self.request("GET", "/api/vault/bootstrap")[0], 404)
+        self.assertEqual(self.request("POST", "/api/vault/bootstrap", json.dumps({"verifier": "b" * 64}), {"Content-Type": "application/json"})[0], 403)
+        status, _, body = self.request("POST", "/login", json.dumps({"token": token}), {"Content-Type": "application/json"})
+        self.assertEqual((status, json.loads(body)["needs_bootstrap"]), (401, False))
+        self.assertEqual(self.request("POST", "/api/vault/initialize", json.dumps({}), {"Content-Type": "application/json"})[0], 403)
+        self.assertEqual(cs.load_vault(PASSWORD, allow_initialize=True), (False, cs.V1_UNSUPPORTED_MESSAGE))
+        self.assertIsNone(cs.ACTIVE_DEK)
+        self.assertEqual(snapshot(), before)
+
     def test_existing_vault_bootstraps_sign_in_once_from_this_computer(self):
         self.init_vault()
         cs.lock_vault()

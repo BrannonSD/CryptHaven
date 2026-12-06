@@ -17,7 +17,7 @@ import unittest
 
 os.environ.setdefault("CRYPTHAVEN_TLS_DIR", tempfile.mkdtemp(prefix="crypthaven_test_tls_store_"))
 
-from cryptography.fernet import Fernet  # noqa: E402
+from cryptography.fernet import Fernet  # noqa: E402  (test vectors only: proves v1 tokens are refused)
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
 
 import crypthaven_server as cs  # noqa: E402
@@ -49,9 +49,8 @@ class BrowserEngineCompatibilityTests(unittest.TestCase):
         dek2 = cs.generate_dek()
         nonce = secrets.token_bytes(12)
         v2_plain = b"legacy v2 bytes"
-        # v1 vectors
-        salt1 = secrets.token_bytes(16)
-        fernet_key = cs.derive_key(PASSWORD, salt1)
+        # v1 (Fernet) is no longer supported: the browser must refuse its KDF and its tokens.
+        v1_token = Fernet(Fernet.generate_key()).encrypt(b"legacy v1 bytes").decode("ascii")
         vectors = {
             "password": PASSWORD,
             "v3": {"kdf": {"kind": "argon2id", "salt": b64(salt), "time_cost": cs.ARGON2_TIME_COST,
@@ -62,9 +61,8 @@ class BrowserEngineCompatibilityTests(unittest.TestCase):
             "v2": {"kdf": {"kind": "argon2id", "salt": b64(salt2), "time_cost": 3, "memory_cost": 65536, "parallelism": 4},
                    "wrapped_dek": b64(cs.wrap_dek(dek2, cs.derive_kek(PASSWORD, salt2))), "dek_hex": dek2.hex(),
                    "payload": b64(b"\x02" + nonce + AESGCM(dek2).encrypt(nonce, v2_plain, None)), "plaintext": b64(v2_plain)},
-            "v1": {"kdf": {"kind": "pbkdf2-sha256", "salt": b64(salt1), "iterations": 100000},
-                   "key_hex": base64.urlsafe_b64decode(fernet_key).hex(),
-                   "token": Fernet(fernet_key).encrypt(b"legacy v1 bytes").decode("ascii"), "plaintext": "legacy v1 bytes"},
+            "v1": {"kdf": {"kind": "pbkdf2-sha256", "salt": b64(secrets.token_bytes(16)), "iterations": 100000},
+                   "token": v1_token},
         }
         with tempfile.TemporaryDirectory() as temp:
             vectors_path, out_path = os.path.join(temp, "vectors.json"), os.path.join(temp, "out.json")
@@ -78,7 +76,7 @@ class BrowserEngineCompatibilityTests(unittest.TestCase):
 
         failed = [name for name, passed in result["checks"].items() if not passed]
         self.assertEqual(failed, [], result["checks"])
-        self.assertGreaterEqual(len(result["checks"]), 15)
+        self.assertGreaterEqual(len(result["checks"]), 14)
 
         # Python reads what the browser wrote.
         self.assertEqual(cs.vault_decrypt(base64.b64decode(result["js_payload"]), dek, context="media:enc_js.enc"), b"made in the browser")

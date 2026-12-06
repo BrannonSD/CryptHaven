@@ -3,13 +3,13 @@
 
    All key material lives here, in the browser tab that unlocked the vault. The
    server only ever receives ciphertext plus a one-way sign-in token:
-       material = Argon2id(password, salt)   (PBKDF2-SHA256 for v1 vaults)
+       material = Argon2id(password, salt)
        token    = SHA-256("CryptHaven-auth-v1:" || material)
    The data key (DEK) is unwrapped here and kept as a non-extractable WebCrypto
    key. Formats are byte-compatible with the Python reference implementation:
      v3 payload: 0x03 | nonce(12) | AES-256-GCM(ct+tag), AAD "CryptHaven:v3:<context>"
      v2 payload: 0x02 | nonce(12) | AES-256-GCM(ct+tag), no AAD
-     v1 payload: Fernet token (AES-128-CBC + HMAC-SHA256), base64url text
+   The original v1 format (PBKDF2 + Fernet) is no longer supported.
      key envelope: AES-256-GCM(KEK, DEK), AAD = canonical sorted compact JSON header */
 (function (root) {
   const subtle = root.crypto && root.crypto.subtle;
@@ -31,11 +31,6 @@
     const out = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
     return out;
-  }
-  function fromB64Url(text) {
-    let s = text.replace(/-/g, '+').replace(/_/g, '/');
-    while (s.length % 4) s += '=';
-    return fromB64(s);
   }
   const toHex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   function concat(...parts) {
@@ -66,11 +61,6 @@
     });
   }
 
-  async function pbkdf2(passwordBytes, salt, iterations) {
-    const base = await subtle.importKey('raw', passwordBytes, 'PBKDF2', false, ['deriveBits']);
-    return new Uint8Array(await subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations }, base, 256));
-  }
-
   function checkArgonParams(p) {
     const ok = Number.isInteger(p.time_cost) && p.time_cost >= 1 && p.time_cost <= 10 &&
       Number.isInteger(p.memory_cost) && p.memory_cost >= 8192 && p.memory_cost <= 1048576 &&
@@ -88,7 +78,6 @@
         if (salt.length !== 32) throw new Error('Invalid salt');
         return await argon2id(pw, salt, { time_cost: kdf.time_cost, memory_cost: kdf.memory_cost, parallelism: kdf.parallelism });
       }
-      if (kdf.kind === 'pbkdf2-sha256') return await pbkdf2(pw, salt, kdf.iterations || 100000);
       throw new Error('Unsupported key derivation');
     } finally { wipe(pw); }
   }
@@ -160,24 +149,7 @@
   // ── payload crypto ──────────────────────────────────────────────────────
   const importDek = (raw) => subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
 
-  async function fernetKeys(raw32) {
-    return {
-      mac: await subtle.importKey('raw', raw32.subarray(0, 16), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']),
-      aes: await subtle.importKey('raw', raw32.subarray(16, 32), 'AES-CBC', false, ['decrypt']),
-    };
-  }
-
-  async function fernetDecrypt(tokenBytes, keys) {
-    const text = new TextDecoder().decode(tokenBytes).trim();
-    const token = fromB64Url(text);
-    if (token.length < 1 + 8 + 16 + 16 + 32 || token[0] !== 0x80) throw new Error('Invalid legacy token');
-    const signed = token.subarray(0, token.length - 32);
-    const mac = token.subarray(token.length - 32);
-    if (!(await subtle.verify('HMAC', keys.mac, mac, signed))) throw new Error('Legacy token failed authentication');
-    return new Uint8Array(await subtle.decrypt({ name: 'AES-CBC', iv: token.subarray(9, 25) }, keys.aes, token.subarray(25, token.length - 32)));
-  }
-
-  /** keys: { aes: CryptoKey|null, fernet: {mac, aes}|null, allowV2: bool } */
+  /** keys: { aes: CryptoKey, allowV2: bool } */
   async function decrypt(bytes, context, keys) {
     const b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
     if (b.length >= 29 && (b[0] === 3 || b[0] === 2) && keys.aes) {
@@ -186,7 +158,6 @@
       if (b[0] === 3) params.additionalData = encoder.encode(AAD_PREFIX + context);
       return new Uint8Array(await subtle.decrypt(params, keys.aes, b.subarray(13)));
     }
-    if (keys.fernet) return fernetDecrypt(b, keys.fernet);
     throw new Error('Unsupported or corrupt ciphertext');
   }
 
@@ -270,7 +241,7 @@
   const api = {
     toB64, fromB64, toHex, sha256, randomBytes, wipe, concat,
     deriveMaterial, authToken, verifierFor, createEnvelope, unwrapEnvelope, unwrapLegacyDek,
-    importDek, fernetKeys, fernetDecrypt, decrypt, encrypt, decryptIndex, encryptIndex, sanitizeIndex,
+    importDek, decrypt, encrypt, decryptIndex, encryptIndex, sanitizeIndex,
     canonicalHeader, newId, DEFAULT_KDF,
     PART_SIZE, MAX_PARTS, isParted, checkParted, partId, partContext, partIds,
     setArgonImpl(fn) { argonImpl = fn; },
