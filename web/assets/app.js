@@ -128,7 +128,7 @@
   const S = {
     pub: null,
     session: { allow_downloads: false, enable_remote_shutdown: false, max_upload_bytes: 128 * 1024 * 1024 },
-    keys: null,            // { aes, fernet, allowV2 } — only ever in this tab's memory
+    keys: null,            // { aes, allowV2 } — only ever in this tab's memory
     index: [],             // decrypted vault index
     etag: '',
     folders: [],
@@ -146,7 +146,6 @@
     expanded: new Set(store.get('expanded', [])),
   };
   const byId = new Map();
-  const readOnly = () => S.pub && S.pub.state === 'v1';
 
   // ── Network ────────────────────────────────────────────────────────────
   function csrfToken() {
@@ -414,13 +413,12 @@
     const state = keyInfo.state;
     if (state === 'v3') {
       const raw = await V.unwrapEnvelope(keyInfo.envelope, material);
-      try { return { aes: await V.importDek(raw), fernet: null, allowV2: true }; } finally { V.wipe(raw); }
+      try { return { aes: await V.importDek(raw), allowV2: true }; } finally { V.wipe(raw); }
     }
     if (state === 'v2') {
       const raw = await V.unwrapLegacyDek(keyInfo.wrapped_dek, material);
-      try { return { aes: await V.importDek(raw), fernet: null, allowV2: true }; } finally { V.wipe(raw); }
+      try { return { aes: await V.importDek(raw), allowV2: true }; } finally { V.wipe(raw); }
     }
-    if (state === 'v1') return { aes: null, fernet: await V.fernetKeys(material), allowV2: false };
     throw new Error('Unsupported vault format');
   }
 
@@ -435,7 +433,6 @@
   // and on a conflict (another device saved first) reload and re-apply.
   let commitChain = Promise.resolve();
   function commitIndex(mutate) {
-    if (readOnly()) return Promise.reject(new Error('This legacy vault is read-only until it is migrated (Settings › Maintenance).'));
     const run = async () => {
       for (let attempt = 0; attempt < 3; attempt++) {
         const draft = structuredClone(S.index);
@@ -607,6 +604,7 @@
     const n = ids.length;
     const partLength = (i) => (i < n - 1 ? item.part_size : item.size - item.part_size * (n - 1));
     const fetchPart = (i) => {
+      if (signal && signal.aborted) return Promise.reject(new DOMException('Aborted', 'AbortError'));
       const p = fetchBytes(`/api/vault/blob/${encodeURIComponent(ids[i])}`, null, signal);
       p.catch(() => {});   // awaited below; a prefetch that is never reached must not surface as an unhandled rejection
       return p;
@@ -643,13 +641,32 @@
     return `parts:${V.toHex(await V.sha256(V.concat(...hashes)))}`;
   }
 
+  // Media loads in progress, so deleting an item can cancel its load before its
+  // files disappear from the server (a large item is fetched part by part).
+  const mediaLoads = new Map();   // enc_id -> Set<AbortController>
+  function cancelMediaLoads(ids) {
+    for (const id of ids) for (const controller of mediaLoads.get(id) || []) controller.abort();
+  }
+
   async function mediaBlob(item, onProgress, signal) {
-    if (V.isParted(item)) return partedBlob(item, onProgress, signal);
-    const plain = await decryptBlob(item.enc_id, `media:${item.enc_id}`, onProgress, signal);
-    const [kind, type] = sniff(plain);
-    const blob = new Blob([plain], { type: kind ? type : 'application/octet-stream' });
-    V.wipe(plain);
-    return { blob, kind, type };
+    const own = new AbortController();
+    const relay = () => own.abort();
+    if (signal) { if (signal.aborted) own.abort(); else signal.addEventListener('abort', relay, { once: true }); }
+    let loads = mediaLoads.get(item.enc_id);
+    if (!loads) mediaLoads.set(item.enc_id, (loads = new Set()));
+    loads.add(own);
+    try {
+      if (V.isParted(item)) return await partedBlob(item, onProgress, own.signal);
+      const plain = await decryptBlob(item.enc_id, `media:${item.enc_id}`, onProgress, own.signal);
+      const [kind, type] = sniff(plain);
+      const blob = new Blob([plain], { type: kind ? type : 'application/octet-stream' });
+      V.wipe(plain);
+      return { blob, kind, type };
+    } finally {
+      loads.delete(own);
+      if (!loads.size) mediaLoads.delete(item.enc_id);
+      if (signal) signal.removeEventListener('abort', relay);
+    }
   }
 
   async function mediaUrl(item, onProgress, signal) {
@@ -674,7 +691,7 @@
   // encrypted and recorded in the index in small batches.
   const thumbJobs = { queue: [], running: false, assigned: [], timer: null, tried: new Set() };
   function queueThumbnail(item, blob, kind) {
-    if (readOnly() || item.enc_thumb_id || thumbJobs.tried.has(item.enc_id)) return;
+    if (item.enc_thumb_id || thumbJobs.tried.has(item.enc_id)) return;
     thumbJobs.tried.add(item.enc_id);
     thumbJobs.queue.push({ item, blob, kind });
     if (!thumbJobs.running) runThumbnailJobs();
@@ -1037,8 +1054,8 @@
       const emptyArt = S.query ? ['search', 'No matches', `Nothing here is named like “${S.query}”.`]
         : S.view === '__FAVORITES__' ? ['star', 'No favorites yet', 'Tap the star on any photo or video to collect it here.']
         : S.files.length ? ['images', 'Nothing of this type', 'Try a different filter.']
-        : ['upload', kids.length ? 'No items directly in this folder' : 'This folder is empty', readOnly() ? 'This legacy vault is read-only until it is migrated.' : 'Drop photos and videos anywhere on this page, or use Upload.'];
-      const action = !S.files.length && !S.query && !readOnly() ? h('button', { class: 'btn primary', onclick: () => $('#file-input').click() }, icon('upload', 'icon sm'), 'Upload') : null;
+        : ['upload', kids.length ? 'No items directly in this folder' : 'This folder is empty', 'Drop photos and videos anywhere on this page, or use Upload.'];
+      const action = !S.files.length && !S.query ? h('button', { class: 'btn primary', onclick: () => $('#file-input').click() }, icon('upload', 'icon sm'), 'Upload') : null;
       content.append(h('div', { class: 'empty' }, h('div', { class: 'art' }, icon(emptyArt[0])), h('h3', { text: emptyArt[1] }), h('p', { text: emptyArt[2] }), action));
       return;
     }
@@ -1206,15 +1223,14 @@
   });
 
   function itemMenu(f, index) {
-    const ro = readOnly();
     return [
       { text: 'Open', icon: 'image', action: () => viewer.open(index) },
-      ro ? null : { text: f.starred ? 'Remove from favorites' : 'Add to favorites', icon: 'star', action: () => toggleStar(f) },
-      ro ? null : { text: 'Move to…', icon: 'folder-move', action: () => moveItems([f.enc_id]) },
+      { text: f.starred ? 'Remove from favorites' : 'Add to favorites', icon: 'star', action: () => toggleStar(f) },
+      { text: 'Move to…', icon: 'folder-move', action: () => moveItems([f.enc_id]) },
       S.session.allow_downloads ? { text: 'Download original', icon: 'download', action: () => download(f) } : null,
       { text: 'Select', icon: 'select', action: () => { setSelecting(true); toggleSelect(f.enc_id, index); } },
-      ro ? null : '-',
-      ro ? null : { text: 'Delete…', icon: 'trash', danger: true, action: () => deleteItems([f.enc_id]) },
+      '-',
+      { text: 'Delete…', icon: 'trash', danger: true, action: () => deleteItems([f.enc_id]) },
     ].filter(Boolean);
   }
 
@@ -1252,7 +1268,7 @@
     const n = S.selected.size;
     $('#sel-count').textContent = n ? `${numberFormat.format(n)} selected` : 'Select items';
     for (const id of ['sel-star', 'sel-move', 'sel-delete', 'sel-download']) $(`#${id}`).disabled = n === 0;
-    for (const id of ['sel-star', 'sel-move', 'sel-delete']) $(`#${id}`).hidden = readOnly();
+    for (const id of ['sel-star', 'sel-move', 'sel-delete']) $(`#${id}`).hidden = false;
     const allStarred = n > 0 && [...S.selected].every((id) => byId.get(id)?.starred);
     $('#sel-star .txt').textContent = allStarred ? 'Unfavorite' : 'Favorite';
     $('#sel-download').hidden = !S.session.allow_downloads;
@@ -1347,12 +1363,13 @@
       if (isPlaceholder(item)) continue;
       for (const id of [...mediaFileIds(item), item.enc_thumb_id]) if (id && !live.has(id)) files.push(id);
     }
+    cancelMediaLoads(removed.map((item) => item.enc_id));
     for (let i = 0; i < files.length; i += 5000) await req('/api/vault/delete', { method: 'POST', json: { ids: files.slice(i, i + 5000) } });
     return removed.filter(isMedia).length;
   }
 
   async function deleteItems(ids) {
-    if (!ids.length || readOnly()) return false;
+    if (!ids.length) return false;
     const name = ids.length === 1 ? `“${byId.get(ids[0])?.name || 'this item'}”` : plural(ids.length, 'item');
     const ok = await confirmDialog({
       title: ids.length === 1 ? 'Delete item?' : `Delete ${plural(ids.length, 'item')}?`,
@@ -1483,7 +1500,7 @@
       moreBtn.addEventListener('click', () => {
         const f = current(); if (!f) return;
         showMenu(moreBtn, [
-          readOnly() ? null : { text: 'Move to…', icon: 'folder-move', action: () => moveItems([f.enc_id]).then(() => {
+          { text: 'Move to…', icon: 'folder-move', action: () => moveItems([f.enc_id]).then(() => {
             if (!S.visible.length) { close(); return; }
             index = Math.min(index, S.visible.length - 1);
             slides.forEach(clearSlide);
@@ -1528,8 +1545,6 @@
       index = Math.max(0, Math.min(S.visible.length - 1, i));
       root.classList.toggle('no-save', !S.session.allow_downloads);
       dlBtn.hidden = !S.session.allow_downloads;
-      delBtn.hidden = readOnly();
-      starBtn.hidden = readOnly();
       if (!root.isConnected) {
         document.body.append(root);
         overlays.push(root, () => close(true));
@@ -1898,7 +1913,7 @@
 
     async function removeCurrent() {
       const f = current();
-      if (!f || readOnly()) return;
+      if (!f) return;
       if (await deleteItems([f.enc_id])) {
         if (!S.visible.length) { close(); return; }
         index = Math.min(index, S.visible.length - 1);
@@ -2055,7 +2070,7 @@
       else if (key === 'Home') { e.preventDefault(); index = 0; slides.forEach(clearSlide); loadAll(); }
       else if (key === 'End') { e.preventDefault(); index = S.visible.length - 1; slides.forEach(clearSlide); loadAll(); }
       else if (key === 'Escape') { e.preventDefault(); if (zoom.s > 1) resetZoom(true); else close(); }
-      else if ((key === 'f' || key === 'F') && !readOnly()) { e.preventDefault(); f && toggleStar(f); }
+      else if (key === 'f' || key === 'F') { e.preventDefault(); f && toggleStar(f); }
       else if (key === 'i' || key === 'I') { e.preventDefault(); toggleInfo(); }
       else if ((key === 'd' || key === 'D') && S.session.allow_downloads) { e.preventDefault(); f && download(f); }
       else if (key === 'Delete') { e.preventDefault(); removeCurrent(); }
@@ -2099,7 +2114,7 @@
     try {
       // Prove this is the key the library is encrypted with before re-wrapping it.
       const { bytes } = await req('/api/vault/index', { raw: true });
-      await V.decryptIndex(bytes, { aes: await V.importDek(raw), fernet: null, allowV2: false });
+      await V.decryptIndex(bytes, { aes: await V.importDek(raw), allowV2: false });
       const fresh = await V.createEnvelope(password, raw, undefined, 2);
       await req('/api/vault/upgrade', { method: 'POST', json: { feature: 'large-files', old_token: oldToken, envelope: fresh.envelope, verifier: fresh.verifier } });
     } finally { V.wipe(raw); }
@@ -2110,7 +2125,7 @@
 
   function enableLargeFiles({ reason } = {}) {
     if (S.session.large_files) return Promise.resolve(true);
-    if (S.session.state !== 'v3' || readOnly()) return Promise.reject(new Error('Only a current (v3) vault can store large files.'));
+    if (S.session.state !== 'v3') return Promise.reject(new Error('Only a current (v3) vault can store large files.'));
     const pw = passwordField('Master password', 'current-password');
     const backed = h('input', { type: 'checkbox' });
     const error = h('p', { class: 'hint', hidden: true });
@@ -2164,7 +2179,6 @@
     }
 
     function add(fileList, folder) {
-      if (readOnly()) { toast('This legacy vault is read-only until it is migrated.', { kind: 'error' }); return; }
       const files = Array.from(fileList || []);
       if (!files.length) return;
       ensurePanel();
@@ -2472,7 +2486,7 @@
       const index = await V.encryptIndex(S.index, newAes);
       await req(`/api/vault/rewrite/${token}/commit`, { method: 'POST', json: { index: V.toB64(index), envelope: fresh.envelope, verifier: fresh.verifier } });
       token = null;
-      S.keys = { aes: newAes, fernet: null, allowV2: false };
+      S.keys = { aes: newAes, allowV2: false };
       S.pub = await req('/api/vault/public');
       S.session = Object.assign(S.session, await req('/api/session'));
       await loadIndex();
@@ -2532,11 +2546,11 @@
     pane.append(h('div', { class: 'zk-note' }, icon('shield', 'icon sm'),
       h('span', { text: 'Zero-knowledge: your password, keys and decrypted photos never leave this device. The CryptHaven server only stores and sends ciphertext.' })));
     const formatBadge = S.pub.state === 'v3' ? h('span', { class: 'badge ok', text: S.session.sealed ? 'Current · sealed' : 'Current' })
-      : h('span', { class: 'badge warn', text: S.pub.state === 'v1' ? 'Legacy · read-only' : 'Upgrade available' });
+      : h('span', { class: 'badge warn', text: 'Upgrade available' });
     pane.append(h('div', { class: 'card' }, h('h4', { text: 'Vault' }), h('dl', { class: 'kv' },
       h('dt', { text: 'Format' }), h('dd', {}, `${S.pub.state} `, formatBadge),
       h('dt', { text: 'Encryption' }), h('dd', { text: 'AES-256-GCM with per-item context binding' }),
-      h('dt', { text: 'Key derivation' }), h('dd', { text: S.pub.kdf.kind === 'argon2id' ? `Argon2id (${Math.round(S.pub.kdf.memory_cost / 1024)} MiB, ${S.pub.kdf.time_cost} passes, ${S.pub.kdf.parallelism} lanes), in this browser` : 'PBKDF2-SHA256 (legacy), in this browser' }),
+      h('dt', { text: 'Key derivation' }), h('dd', { text: `Argon2id (${Math.round(S.pub.kdf.memory_cost / 1024)} MiB, ${S.pub.kdf.time_cost} passes, ${S.pub.kdf.parallelism} lanes), in this browser` }),
       h('dt', { text: 'Auto-lock' }), h('dd', { text: 'After 15 minutes of inactivity' }),
       h('dt', { text: 'App version' }), h('dd', { text: S.session.version || '' }))));
     const connCard = h('div', { class: 'card' }, h('h4', { text: 'This connection' }), h('div', { class: 'spinner' }));
@@ -2572,7 +2586,7 @@
     const next = passwordField('New password', 'new-password');
     const again = passwordField('Confirm new password', 'new-password');
     const msg = h('span', { class: 'hint' });
-    const submit = h('button', { class: 'btn primary', text: 'Change password', disabled: readOnly() });
+    const submit = h('button', { class: 'btn primary', text: 'Change password' });
     submit.addEventListener('click', async () => {
       msg.textContent = '';
       if (next.input.value.length < 12) { msg.textContent = 'The new password needs at least 12 characters.'; next.input.focus(); return; }
@@ -2598,14 +2612,14 @@
     });
     pane.append(
       h('div', { class: 'card' }, h('h4', { text: 'Change master password' }),
-        h('p', { text: readOnly() ? 'Migrate this legacy vault first (Maintenance).' : 'Re-wraps the vault key with a new password, on this device. Your media is not re-encrypted.' }),
+        h('p', { text: 'Re-wraps the vault key with a new password, on this device. Your media is not re-encrypted.' }),
         current.node, next.node, again.node, h('div', { class: 'row' }, submit, msg)),
       h('div', { class: 'card' }, h('h4', {}, 'Large files ', h('span', { class: S.session.large_files ? 'badge ok' : 'badge', text: S.session.large_files ? 'On' : 'Off' })),
         h('p', { text: S.session.large_files
           ? 'Photos and videos over 64 MB are stored as encrypted 16 MB parts, so there is no size limit. This vault opens only in CryptHaven 0.3.5 or later.'
           : `Uploads are limited to ${formatBytes(S.session.max_upload_bytes)}. Allowing large files stores bigger photos and videos as encrypted parts. It is one-way: afterwards this vault opens only in CryptHaven 0.3.5 or later.` }),
         S.session.large_files ? null : h('div', { class: 'row' }, h('button', {
-          class: 'btn', disabled: readOnly() || S.session.state !== 'v3',
+          class: 'btn', disabled: S.session.state !== 'v3',
           onclick: async () => {
             try { if (await enableLargeFiles()) { toast('Large files are on for this vault.', { kind: 'success' }); pane.replaceChildren(); paneSecurity(pane); } } catch (e) { fail(e); }
           },
@@ -2667,7 +2681,6 @@
       if (r.legacy.length) out.append(issueList(`Legacy-format items (${r.legacy.length})`, r.legacy.map((f) => [`${formatBytes(f.size)} v2 file`, f.id]), null,
         'These files use the older format without identity binding. Rotating the data key re-encrypts them.'));
       const repair = async (kind, ids) => {
-        if (readOnly()) throw new Error('Migrate this legacy vault first.');
         if (kind === 'thumbs') {
           await req('/api/vault/snapshot', { method: 'POST', json: { reason: 'integrity' } });
           const set = new Set(ids);
@@ -2920,7 +2933,7 @@
       if (e.target.closest('input, textarea, select')) return;
       if (e.key === '/') { e.preventDefault(); document.body.classList.add('searching'); search.focus(); }
       else if ((e.key === 's' || e.key === 'S') && !e.ctrlKey && !e.metaKey) { setSelecting(!S.selecting); }
-      else if ((e.key === 'u' || e.key === 'U') && !e.ctrlKey && !e.metaKey && !readOnly()) { $('#file-input').click(); }
+      else if ((e.key === 'u' || e.key === 'U') && !e.ctrlKey && !e.metaKey) { $('#file-input').click(); }
       else if ((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')) { e.preventDefault(); selectRange(S.visible.map((_, i) => i)); }
       else if (e.key === 'Escape') { if (S.selecting) setSelecting(false); document.body.classList.remove('drawer-open'); }
     });
@@ -3001,6 +3014,15 @@
       setBusy(false);
     }
 
+    // A folder this version will not open: say why, and offer no password form.
+    function refuse(message) {
+      setMode('unlock');
+      $('#login-title').textContent = 'This vault can’t be opened';
+      $('#login-sub').textContent = '';
+      for (const el of form.children) if (el !== errorBox && el !== notice) el.hidden = true;
+      show(errorBox, message);
+    }
+
     async function connectionBadge() {
       const badge = $('#conn-badge');
       const text = $('#conn-text');
@@ -3030,8 +3052,7 @@
           const boot = await req('/api/vault/bootstrap');
           // Prove the password locally before telling the server what to expect.
           try {
-            if (boot.state === 'v1') await V.decryptIndex(V.fromB64(boot.index), { aes: null, fernet: await V.fernetKeys(material), allowV2: false });
-            else V.wipe(await keysRawCheck(boot, material));
+            V.wipe(await keysRawCheck(boot, material));
           } catch (e) { throw new ApiError('That password did not unlock the vault.', 401); }
           await req('/api/vault/bootstrap', { method: 'POST', json: { verifier: await V.verifierFor(token) } });
           pub.auth = 'ready';
@@ -3060,7 +3081,7 @@
         await req('/api/vault/initialize', { method: 'POST', json: { envelope: fresh.envelope, index: V.toB64(index), verifier: fresh.verifier } });
         await req('/login', { method: 'POST', json: { token: fresh.token }, allow401: true });
         S.pub = await req('/api/vault/public');
-        S.keys = { aes, fernet: null, allowV2: false };
+        S.keys = { aes, allowV2: false };
       } finally { V.wipe(raw); }
     }
 
@@ -3122,7 +3143,8 @@
         S.pub = await req('/api/vault/public');
       } catch (e) { show(errorBox, e.message); return; }
       if (S.pub.state === 'empty') setMode(S.pub.local ? 'create' : 'remote-create');
-      else if (S.pub.state === 'damaged') { setMode('unlock'); form.hidden = true; show(errorBox, 'This vault folder looks incomplete or damaged. CryptHaven will not touch it.'); }
+      else if (S.pub.state === 'damaged') refuse('This vault folder looks incomplete or damaged. CryptHaven will not touch it.');
+      else if (S.pub.state === 'v1') refuse(S.pub.unsupported || 'This vault uses the original v1 (Fernet) format, which CryptHaven no longer opens. Nothing in it was changed.');
       else if (S.pub.auth === 'setup' && !S.pub.local) setMode('remote-setup');
       else setMode('unlock');
       password.focus();
@@ -3139,15 +3161,14 @@
     $('#shell').hidden = false;
     document.body.classList.toggle('no-save', !S.session.allow_downloads);
     $('#vault-subtitle').textContent = `Zero-knowledge vault · ${S.session.version || ''}`.trim();
-    $('#upload-btn').hidden = readOnly();
-    $('#new-folder-btn').hidden = readOnly();
+    $('#upload-btn').hidden = false;
+    $('#new-folder-btn').hidden = false;
     idle.touch();
     idle.start();
     S.view = '';
     navigate(viewFromHash(), { replace: true });
     storageMeter();
-    if (readOnly()) toast('This legacy vault is read-only. Migrate it in Settings › Maintenance to make changes.', { kind: 'info', timeout: 9000 });
-    else if (S.pub.state === 'v2') toast('This vault uses an older format. Open Settings › Maintenance to upgrade it.', { kind: 'info', timeout: 9000 });
+    if (S.pub.state === 'v2') toast('This vault uses an older format. Open Settings › Maintenance to upgrade it.', { kind: 'info', timeout: 9000 });
     if (S.pub.state === 'v3' && S.session.sealed === null) {
       req('/api/vault/seal').then((seal) => { if (seal && seal.sealed && S.keys) { S.keys.allowV2 = false; S.session.sealed = true; } }).catch(() => {});
     }

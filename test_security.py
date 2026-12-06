@@ -23,7 +23,6 @@ from unittest import mock
 os.environ.setdefault("CRYPTHAVEN_TLS_DIR", tempfile.mkdtemp(prefix="crypthaven_test_tls_store_"))
 
 from cryptography.exceptions import InvalidTag
-from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 import crypthaven_server as cs
@@ -53,31 +52,6 @@ class TemporaryVaultTestCase(unittest.TestCase):
     def initialize(self, password=PASSWORD):
         success, message = cs.load_vault(password, allow_initialize=True)
         self.assertTrue(success, message)
-
-    def create_legacy_vault(self):
-        salt = secrets.token_bytes(16)
-        fernet = Fernet(cs.derive_key(PASSWORD, salt))
-        item = {
-            "enc_id": "enc_legacy_media.enc",
-            "name": "legacy.jpg",
-            "subfolder": "",
-            "rel_path": "legacy.jpg",
-            "size": 18,
-            "is_video": False,
-            "is_live_photo": False,
-            "mtime": time.time(),
-            "starred": False,
-            "enc_thumb_id": "enc_legacy_thumb.enc",
-        }
-        plaintext = b"legacy media bytes"
-        thumbnail = b"legacy thumbnail"
-        cs.atomic_write(cs.SALT_PATH, salt)
-        cs.atomic_write(cs.INDEX_PATH, fernet.encrypt(json.dumps([item]).encode("utf-8")))
-        cs.atomic_write(cs.safe_vault_path(item["enc_id"]), fernet.encrypt(plaintext))
-        cs.atomic_write(cs.safe_vault_path(item["enc_thumb_id"]), fernet.encrypt(thumbnail))
-        success, message = cs.load_vault(PASSWORD)
-        self.assertTrue(success, message)
-        return item, plaintext, thumbnail
 
     def create_v2_vault(self):
         salt = secrets.token_bytes(cs.KEK_SALT_SIZE)
@@ -350,50 +324,41 @@ class MutationCommitTests(TemporaryVaultTestCase):
 
 
 class MigrationTests(TemporaryVaultTestCase):
-    def test_legacy_migration_stages_verifies_and_commits(self):
-        item, plaintext, thumbnail = self.create_legacy_vault()
-        migrated = cs.migrate_legacy_vault(PASSWORD)
-        self.assertEqual(migrated, 1)
-        self.assertEqual(cs.vault_metadata_state(self.temp_dir), "v3")
-        self.assertFalse(os.path.exists(cs.MIGRATION_JOURNAL_PATH))
-        self.assertFalse(os.path.exists(cs.SALT_PATH))
+    def test_v1_fernet_vault_is_refused_and_left_untouched(self):
+        # Original v1 layout (PBKDF2 salt + Fernet tokens); support was removed in 0.3.5.
+        cs.atomic_write(cs.SALT_PATH, secrets.token_bytes(16))
+        cs.atomic_write(cs.INDEX_PATH, b"gAAAAA" + secrets.token_bytes(64))
+        cs.atomic_write(cs.safe_vault_path("enc_v1_media.enc"), b"gAAAAA" + secrets.token_bytes(64))
 
-        with open(cs.safe_vault_path(item["enc_id"]), "rb") as media_file:
-            self.assertEqual(
-                cs.vault_decrypt(
-                    media_file.read(), cs.ACTIVE_DEK,
-                    context=f"media:{item['enc_id']}"
-                ),
-                plaintext,
-            )
-        with open(cs.safe_vault_path(item["enc_thumb_id"]), "rb") as thumb_file:
-            self.assertEqual(
-                cs.vault_decrypt(
-                    thumb_file.read(), cs.ACTIVE_DEK,
-                    context=f"thumb:{item['enc_thumb_id']}"
-                ),
-                thumbnail,
-            )
+        def snapshot():
+            found = {}
+            for root, _, names in os.walk(self.temp_dir):
+                for name in names:
+                    with open(os.path.join(root, name), "rb") as handle:
+                        found[os.path.relpath(os.path.join(root, name), self.temp_dir)] = handle.read()
+            return found
 
-    def test_interruption_after_data_swap_rolls_back_legacy_vault(self):
-        item, plaintext, _ = self.create_legacy_vault()
-        with self.assertRaises(RuntimeError):
-            cs.migrate_legacy_vault(PASSWORD, _fault_at="after_data_swap")
-
+        before = snapshot()
         self.assertEqual(cs.vault_metadata_state(self.temp_dir), "legacy")
+        for allow_initialize in (False, True):
+            self.assertEqual(cs.load_vault(PASSWORD, allow_initialize=allow_initialize), (False, cs.V1_UNSUPPORTED_MESSAGE))
+        self.assertIsNone(cs.ACTIVE_DEK)
+        with self.assertRaises(ValueError):
+            cs.migrate_vault_to_v3(PASSWORD)
+        self.assertEqual(snapshot(), before)
+        with self.assertRaises(ValueError):
+            cs.vault_decrypt(before[os.path.join("data", "enc_v1_media.enc")], cs.generate_dek(), context="media:enc_v1_media.enc")
+
+    def test_v2_interruption_after_data_swap_rolls_back(self):
+        item, plaintext, _, _ = self.create_v2_vault()
+        with self.assertRaises(RuntimeError):
+            cs.migrate_vault_to_v3(PASSWORD, _fault_at="after_data_swap")
+        self.assertEqual(cs.vault_metadata_state(self.temp_dir), "v2")
+        self.assertFalse(os.path.exists(cs.KEY_ENVELOPE_PATH))
         self.assertFalse(os.path.exists(cs.MIGRATION_JOURNAL_PATH))
         cs.lock_vault()
         self.assertTrue(cs.load_vault(PASSWORD)[0])
-        with open(cs.safe_vault_path(item["enc_id"]), "rb") as media_file:
-            self.assertEqual(cs.ACTIVE_FERNET.decrypt(media_file.read()), plaintext)
-
-    def test_interruption_after_index_replace_rolls_back_legacy_vault(self):
-        self.create_legacy_vault()
-        with self.assertRaises(RuntimeError):
-            cs.migrate_legacy_vault(PASSWORD, _fault_at="after_index_replace")
-        self.assertEqual(cs.vault_metadata_state(self.temp_dir), "legacy")
-        cs.lock_vault()
-        self.assertTrue(cs.load_vault(PASSWORD)[0])
+        self.assertEqual(cs.read_payload(item["enc_id"], f"media:{item['enc_id']}"), plaintext)
 
     def test_v2_migration_reencrypts_every_payload_and_rotates_dek(self):
         item, plaintext, thumbnail, original_dek = self.create_v2_vault()

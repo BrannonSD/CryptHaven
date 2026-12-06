@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.3.5-alpha - unreleased
+## v0.3.5-alpha - 2026-12-06
 
 ### Large files
 
@@ -21,6 +21,13 @@
   - The server refuses any later envelope with version 1, and the previous envelope is kept in a recovery bundle.
   - `remote_vault.ps1 start` refuses an upgraded vault if its configured EXE is older than 0.3.5.
 
+### Removed
+
+- **v1 (Fernet) vaults.** CryptHaven no longer opens the original v0.1.x format (PBKDF2 + Fernet, AES-128-CBC), and the Fernet and PBKDF2 code is gone from the server and the browser.
+  - A v1 folder is still recognised as a vault, so it is never mistaken for an empty folder and set up as a new one.
+  - The launcher, the browser and `remote_vault.ps1 start` refuse it with a clear message and change nothing in it.
+  - v2 vaults still open and migrate to v3.
+
 ### Robustness
 
 - **Stored copies are confirmed.** The PC reads back every file it stores, including key-rotation staging, and returns its SHA-256. The upload or rotation counts only if that matches what the browser sent.
@@ -29,9 +36,11 @@
 ### Fixes
 
 - **Uploads no longer stall at 97%.** Uploads run two at a time. When two finished within a quarter of a second, one row waited forever, though its file had been saved. Every row now finishes.
-- **Tall photos fit the viewer.** A portrait photo on a landscape screen overflowed it, so only the top part showed.
+- **Tall photos and portrait videos fit the viewer.** On a landscape screen, a portrait photo or video ran past the bottom of the screen, so only the top part showed.
+- **Deleting an item cancels its loading first.** Deleting a large video while the viewer was still loading it could request a part that had just been removed. Loads of an item are now cancelled before its files are deleted.
+- **A vault that can't be opened says why.** The message for a damaged vault folder was hidden along with the password form. It now shows.
 - **No blurry flash when moving between photos.** The next photo is decoded ahead of time. Moving to it now keeps that image instead of rebuilding it from the blurred preview. A video keeps its still frame until the player is ready.
-- **Tests.** The browser test uploads five photos at once, checks that a tall photo fits, and checks that the next photo is shown from its decoded image.
+- **Tests.** The browser test uploads five photos at once, checks that a tall photo and a portrait video fit, and checks that the next photo is shown from its decoded image. New tests check that a v1 vault is refused and left byte-identical, at the server, in the browser engine and in the browser.
 
 ## v0.3.4-alpha - 2026-12-03
 

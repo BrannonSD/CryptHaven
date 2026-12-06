@@ -408,7 +408,7 @@ VAULT_STATES = {
     "checking": ("Checking…", "neutral", "folder"),
     "v3": ("Vault", "success", "vault"),
     "v2": ("Vault · older format", "success", "vault"),
-    "legacy": ("Vault · read-only (v1)", "warning", "vault"),
+    "legacy": ("Vault · v1, not supported", "danger", "vault"),
     "damaged": ("Incomplete", "warning", "vault"),
     "empty": ("Empty folder", "neutral", "folder"),
     "folder": ("Not a vault", "neutral", "folder"),
@@ -736,6 +736,12 @@ class VaultPicker:
         if state == "missing":
             messagebox.showerror("Folder not found",
                                  f"{path}\n\nThis folder can’t be found. If it’s on a removable or network drive, connect the drive and try again.",
+                                 parent=self.root)
+            return
+        if state == "legacy":
+            messagebox.showerror("This vault format is no longer supported",
+                                 f"{path}\n\nThis vault uses the original v1 (Fernet) format, which this version of CryptHaven "
+                                 "no longer opens. Nothing in it was changed.",
                                  parent=self.root)
             return
         if state == "empty":

@@ -308,7 +308,7 @@ def live_photos(s):
     page = s.page
     search_for(page, "IMG_0050")
     tiles = page.locator(PHOTO_TILE)
-    assert tiles.count() == 1, f"IMG_0050 search returned {tiles.count()} tiles (the motion clip must be hidden)"
+    expect(tiles, "IMG_0050 must be one tile (the motion clip is hidden)").to_have_count(1, timeout=10000)
     expect(tiles.first.locator(".live")).to_be_visible()
     tiles.first.click()
     expect(page.locator(".viewer .slide[data-active='true'] img.full.loaded")).to_be_visible(timeout=15000)
@@ -376,6 +376,17 @@ def live_upload_pair(out):
                     "-preset", "ultrafast", "-c:a", "aac", "-shortest", "-movflags", "+faststart", mov], check=True)
     subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-ss", "0.7", "-i", mov, "-frames:v", "1", "-q:v", "3", jpg], check=True)
     return jpg, mov
+
+
+def portrait_video(out):
+    """A short 9:16 H.264 MP4, or None without ffmpeg."""
+    ffmpeg = next((c for c in (shutil.which("ffmpeg"), r"C:\ffmpeg\bin\ffmpeg.exe") if c and os.path.isfile(c)), None)
+    if not ffmpeg:
+        return None
+    path = os.path.join(out, "e2e-portrait.mp4")
+    subprocess.run([ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=duration=2:size=360x640:rate=30",
+                    "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-movflags", "+faststart", path], check=True)
+    return path
 
 
 PART_SIZE = 16 * 1024 * 1024
@@ -629,6 +640,43 @@ def selection_and_mutations(s, base):
     page.keyboard.press("Escape")
     expect(page.locator(".viewer")).to_have_count(0)
     clear_search(page)
+    portrait = portrait_video(s.out)
+    if portrait:
+        # A portrait video fits the screen too (the player is its own grid).
+        expect(page.locator(".uploads")).to_have_count(0, timeout=10000)
+        page.set_input_files("#file-input", portrait)
+        expect(page.locator(".uploads li.done")).to_have_count(1, timeout=30000)
+        search_for(page, "e2e-portrait")
+        page.locator(PHOTO_TILE).first.click()
+        page.wait_for_function("""() => {
+            const v = document.querySelector('.viewer .slide[data-active="true"] .player video');
+            const failed = [...document.querySelectorAll('.viewer .slide[data-active="true"] .state')].some((n) => /can.t play/.test(n.textContent));
+            return (v && v.readyState >= 1 && v.videoHeight > 0) || failed;
+        }""", timeout=30000)
+    if portrait and page.locator(".viewer .slide[data-active='true'] .player video").count() == 0:
+        s.step("portrait video: this browser build cannot decode H.264, so its fit is checked in the other browser")
+        page.keyboard.press("Escape")
+        expect(page.locator(".viewer")).to_have_count(0)
+        clear_search(page)
+    elif portrait:
+        page.wait_for_timeout(300)
+        fit = page.evaluate("""() => {
+            const s = document.querySelector('.viewer .slide[data-active="true"]').getBoundingClientRect();
+            const v = document.querySelector('.viewer .slide[data-active="true"] .player video');
+            const r = v.getBoundingClientRect();
+            // The picture inside the element (object-fit: contain letterboxes it).
+            const scale = Math.min(r.width / v.videoWidth, r.height / v.videoHeight);
+            return { slide: [s.top, s.bottom, s.height, s.width], video: [r.top, r.bottom, r.height],
+                     picture: [v.videoWidth * scale, v.videoHeight * scale] };
+        }""")
+        s.shot("11c-portrait-video")
+        (s_top, s_bottom, s_height, s_width), (v_top, v_bottom, _), (p_width, p_height) = fit["slide"], fit["video"], fit["picture"]
+        assert v_top >= s_top - 1 and v_bottom <= s_bottom + 1, f"portrait video overflows the viewer: {fit}"
+        assert p_height >= s_height - 2 or p_width >= s_width - 2, f"portrait video is shrunk instead of filling the viewer: {fit}"
+        s.step(f"portrait video fits the viewer ({p_width:.0f}x{p_height:.0f} in {s_width:.0f}x{s_height:.0f})")
+        page.keyboard.press("Escape")
+        expect(page.locator(".viewer")).to_have_count(0)
+        clear_search(page)
     pair = live_upload_pair(s.out)
     if pair:
         expect(page.locator(".uploads")).to_have_count(0, timeout=10000)

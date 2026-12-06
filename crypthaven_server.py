@@ -28,10 +28,8 @@ import pillow_heif
 
 from cryptography import x509
 from cryptography.x509.oid import NameOID
-from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from argon2.low_level import hash_secret_raw, Type as Argon2Type
 
@@ -340,8 +338,16 @@ def recover_interrupted_migration():
         raise RuntimeError(f"Vault migration recovery failed: {exc}") from exc
 
 
+V1_UNSUPPORTED_MESSAGE = ("This vault uses the original v1 (Fernet) format, which CryptHaven no longer opens. "
+                          "Nothing in it was changed.")
+
+
 def vault_metadata_state(folder_path: str) -> str:
-    """Classify a vault without converting damaged metadata into a new vault."""
+    """Classify a vault without converting damaged metadata into a new vault.
+
+    "legacy" is the original v1 (Fernet) layout. It is still recognised so it is
+    never mistaken for an empty folder, but it can no longer be opened.
+    """
     salt = os.path.exists(os.path.join(folder_path, "vault_salt.bin"))
     index = os.path.exists(os.path.join(folder_path, "vault_index.json"))
     dek = os.path.exists(os.path.join(folder_path, "vault_dek.bin"))
@@ -534,8 +540,7 @@ def launch_vault_selector_ui() -> str:
 
 # ── Runtime State ──────────────────────────────────────────────────────────
 ACTIVE_SESSIONS = {}
-ACTIVE_FERNET = None   # Legacy — kept for Fernet migration fallback
-ACTIVE_DEK = None      # v2 — the active Data Encryption Key (AES-256-GCM)
+ACTIVE_DEK = None      # the active Data Encryption Key (AES-256-GCM)
 DECRYPTED_INDEX = []
 ENC_ID_LOOKUP = {}  # enc_id -> item dict for O(1) lookups
 LAST_ACTIVITY_TIME = time.time()
@@ -1187,26 +1192,20 @@ def vault_encrypt(plaintext: bytes, dek: bytes, context: str | bytes | None = No
     ciphertext = aesgcm.encrypt(nonce, plaintext, content_aad(context))
     return b'\x03' + nonce + ciphertext
 
-def vault_decrypt(data: bytes, dek: bytes, fernet_fallback=None,
-                  context: str | bytes | None = None) -> bytes:
-    """Decrypt v3 context-bound data, v2 AES-GCM data, or legacy Fernet data."""
+def vault_decrypt(data: bytes, dek: bytes, context: str | bytes | None = None) -> bytes:
+    """Decrypt v3 context-bound data or v2 AES-GCM data (no other format is accepted)."""
+    if data[0:1] not in (b'\x02', b'\x03'):
+        raise ValueError("Unsupported payload format")
     if len(data) < 1 + NONCE_SIZE + 16:
-        if fernet_fallback is not None and not data.startswith((b'\x02', b'\x03')):
-            return fernet_fallback.decrypt(data)
         raise ValueError("Encrypted payload is truncated")
-    if data[0:1] in (b'\x02', b'\x03'):
-        version = data[0]
-        if version == 2 and LEGACY_PAYLOADS_REJECTED:
-            raise ValueError("Legacy v2 payload rejected: this vault is sealed to v3")
-        nonce = data[1:1 + NONCE_SIZE]
-        ciphertext = data[1 + NONCE_SIZE:]
-        aesgcm = AESGCM(dek)
-        aad = content_aad(context) if version == 3 else None
-        return aesgcm.decrypt(nonce, ciphertext, aad)
-    else:
-        if fernet_fallback is not None:
-            return fernet_fallback.decrypt(data)
-        raise ValueError("Legacy Fernet format detected but no fallback key provided")
+    version = data[0]
+    if version == 2 and LEGACY_PAYLOADS_REJECTED:
+        raise ValueError("Legacy v2 payload rejected: this vault is sealed to v3")
+    nonce = data[1:1 + NONCE_SIZE]
+    ciphertext = data[1 + NONCE_SIZE:]
+    aesgcm = AESGCM(dek)
+    aad = content_aad(context) if version == 3 else None
+    return aesgcm.decrypt(nonce, ciphertext, aad)
 
 
 LEGACY_PAYLOADS_REJECTED = False
@@ -1238,7 +1237,7 @@ VAULT_SCAN_IN_BACKGROUND = True
 
 def active_vault_format_version() -> int | None:
     """Exact ciphertext format of the unlocked vault (waits for the unlock-time scan)."""
-    if ACTIVE_DEK is None and ACTIVE_FERNET is None:
+    if ACTIVE_DEK is None:
         return None
     wait_for_vault_scan()
     with _SCAN_LOCK:
@@ -1249,12 +1248,10 @@ def active_vault_format_version() -> int | None:
 
 def vault_format_version_estimate() -> int | None:
     """Non-blocking format for UI status: exact once the background scan has finished."""
-    if ACTIVE_DEK is None and ACTIVE_FERNET is None:
+    if ACTIVE_DEK is None:
         return None
     if _FORMAT_CACHE is not None:
         return _FORMAT_CACHE
-    if ACTIVE_FERNET is not None and ACTIVE_DEK is None:
-        return 1
     if not os.path.exists(KEY_ENVELOPE_PATH):
         return 2
     return 3
@@ -1286,7 +1283,7 @@ def _run_vault_scan(generation: int):
     except (OSError, ValueError):
         return
     with _SCAN_LOCK:
-        if generation != _SCAN_STATE["generation"] or (ACTIVE_DEK is None and ACTIVE_FERNET is None):
+        if generation != _SCAN_STATE["generation"] or ACTIVE_DEK is None:
             return
         _FORMAT_CACHE = version
         _SCAN_STATE["legacy"] = legacy
@@ -1312,8 +1309,6 @@ def legacy_payload_items() -> list:
 
 def _scan_vault_format_version() -> int | None:
     """Report the unlocked vault's actual ciphertext format, not just its metadata layout."""
-    if ACTIVE_FERNET is not None and ACTIVE_DEK is None:
-        return 1
     if ACTIVE_DEK is not None and os.path.exists(INDEX_PATH):
         # Original v2 vaults use separate salt/wrapped-DEK files. They still need
         # an envelope migration even if a recent index write already emitted v3.
@@ -1405,15 +1400,6 @@ def read_key_envelope(password: str) -> bytes:
     )
     return unwrap_dek(wrapped, kek, key_envelope_aad(header))
 
-def derive_key(password: str, salt: bytes) -> bytes:
-    kdf = PBKDF2HMAC(
-        algorithm=hashes.SHA256(),
-        length=32,
-        salt=salt,
-        iterations=100_000,
-    )
-    return base64.urlsafe_b64encode(kdf.derive(password.encode('utf-8')))
-
 def save_index():
     """Save the decrypted index to disk, encrypted with the active key.
 
@@ -1421,14 +1407,10 @@ def save_index():
     deleting ciphertext) after an index commit that did not happen.
     """
     with VAULT_OPERATION_LOCK:
-        if ACTIVE_DEK is None and ACTIVE_FERNET is None:
+        if ACTIVE_DEK is None:
             raise RuntimeError("Vault is locked; the index was not saved")
         new_json_bytes = json.dumps(DECRYPTED_INDEX, indent=2).encode('utf-8')
-        if ACTIVE_DEK is not None:
-            ciphertext = vault_encrypt(new_json_bytes, ACTIVE_DEK, context="index")
-        else:
-            ciphertext = ACTIVE_FERNET.encrypt(new_json_bytes)
-        atomic_write(INDEX_PATH, ciphertext)
+        atomic_write(INDEX_PATH, vault_encrypt(new_json_bytes, ACTIVE_DEK, context="index"))
 
 
 def validate_encrypted_id(value: str) -> str:
@@ -1478,11 +1460,13 @@ def sanitize_decrypted_index():
 
 def load_vault(password: str, *, allow_initialize=False):
     """Unlock a valid vault, or explicitly initialize a provably empty local vault."""
-    global ACTIVE_FERNET, ACTIVE_DEK, DECRYPTED_INDEX, ENC_ID_LOOKUP, LAST_ACTIVITY_TIME
+    global ACTIVE_DEK, DECRYPTED_INDEX, ENC_ID_LOOKUP, LAST_ACTIVITY_TIME
 
     state = vault_metadata_state(VAULT_FOLDER)
     if state == "damaged":
         return False, "Vault metadata is incomplete. Refusing destructive reinitialization."
+    if state == "legacy":
+        return False, V1_UNSUPPORTED_MESSAGE
 
     if state == "empty":
         if not allow_initialize:
@@ -1505,7 +1489,6 @@ def load_vault(password: str, *, allow_initialize=False):
             raise
 
         ACTIVE_DEK = dek
-        ACTIVE_FERNET = None
         DECRYPTED_INDEX = []
         ENC_ID_LOOKUP = {}
         LAST_ACTIVITY_TIME = time.time()
@@ -1542,33 +1525,11 @@ def load_vault(password: str, *, allow_initialize=False):
             return False, "Vault index failed authentication or is corrupt"
 
         ACTIVE_DEK = dek
-        ACTIVE_FERNET = None
         LAST_ACTIVITY_TIME = time.time()
         refresh_vault_seal()
         return True, "Vault unlocked successfully"
 
-    # Legacy Fernet vault.
-    with open(SALT_PATH, 'rb') as sf:
-        salt = sf.read()
-    try:
-        fernet = Fernet(derive_key(password, salt))
-        with open(INDEX_PATH, 'rb') as idx_f:
-            plaintext = fernet.decrypt(idx_f.read())
-        candidate_index = json.loads(plaintext.decode('utf-8'))
-        if not isinstance(candidate_index, list):
-            raise ValueError("Vault index must be a list")
-        DECRYPTED_INDEX = candidate_index
-        sanitize_decrypted_index()
-    except Exception:
-        DECRYPTED_INDEX = []
-        ENC_ID_LOOKUP = {}
-        return False, "Invalid Password"
-
-    ACTIVE_FERNET = fernet
-    ACTIVE_DEK = None
-    LAST_ACTIVITY_TIME = time.time()
-    refresh_vault_seal()
-    return True, "Vault unlocked successfully (legacy format — migration available)"
+    return False, "Unrecognized vault layout. Nothing was changed."
 
 
 def refresh_vault_seal():
@@ -1585,7 +1546,7 @@ def refresh_vault_seal():
         _SCAN_STATE["generation"] += 1
         _SCAN_STATE["legacy"] = None
         _SCAN_STATE["thread"] = None
-        if ACTIVE_DEK is None and ACTIVE_FERNET is None:
+        if ACTIVE_DEK is None:
             return
         generation = _SCAN_STATE["generation"]
         if not VAULT_SCAN_IN_BACKGROUND:
@@ -1601,8 +1562,7 @@ def refresh_vault_seal():
 
 def lock_vault():
     """Lock the vault — clear all keys, caches and session state from memory."""
-    global ACTIVE_FERNET, ACTIVE_DEK, DECRYPTED_INDEX, ENC_ID_LOOKUP, LEGACY_PAYLOADS_REJECTED, _FORMAT_CACHE
-    ACTIVE_FERNET = None
+    global ACTIVE_DEK, DECRYPTED_INDEX, ENC_ID_LOOKUP, LEGACY_PAYLOADS_REJECTED, _FORMAT_CACHE
     ACTIVE_DEK = None
     DECRYPTED_INDEX = []
     ENC_ID_LOOKUP = {}
@@ -1618,7 +1578,7 @@ def lock_vault():
 def change_vault_password(old_password: str, new_password: str):
     """Verify the current password and atomically replace the v3 key envelope."""
     if ACTIVE_DEK is None:
-        raise ValueError("Please migrate the legacy vault before changing its password")
+        raise ValueError("Vault is locked")
     if len(new_password) < MIN_PASSWORD_LENGTH:
         raise ValueError(f"New password must be at least {MIN_PASSWORD_LENGTH} characters")
 
@@ -2167,54 +2127,40 @@ def repair_vault_integrity(action: str, requested_ids: list) -> dict:
 
 
 def migrate_vault_to_v3(password: str, *, _fault_at: str | None = None, rekey: bool = False) -> int:
-    """Transactionally migrate an unlocked v1 or v2 vault to context-bound v3.
+    """Transactionally migrate an unlocked v2 vault to context-bound v3.
 
     With ``rekey=True`` an already-v3 vault is re-encrypted the same way under a
     fresh data key, which makes every older copy of its ciphertext unusable.
     """
-    global ACTIVE_DEK, ACTIVE_FERNET, MIGRATION_IN_PROGRESS
+    global ACTIVE_DEK, MIGRATION_IN_PROGRESS
     if large_files_enabled():
         # This rewrite only knows whole-file payloads; large files are stored as parts.
         raise ValueError("This vault stores large files. Rotate its data key in the browser (Settings › Maintenance).")
     source_version = active_vault_format_version()
-    if source_version not in ((1, 2, 3) if rekey else (1, 2)):
-        raise ValueError("No v1 or v2 vault is active")
+    if source_version not in ((2, 3) if rekey else (2,)):
+        raise ValueError("No v2 vault is active")
     if len(password) < MIN_PASSWORD_LENGTH:
         raise ValueError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
 
-    if source_version == 1:
-        with open(SALT_PATH, 'rb') as salt_file:
-            legacy_salt = salt_file.read()
-        candidate_fernet = Fernet(derive_key(password, legacy_salt))
-        with open(INDEX_PATH, 'rb') as index_file:
-            candidate_fernet.decrypt(index_file.read())
-        dek = generate_dek()
-
-        def decrypt_source(ciphertext: bytes, context: str) -> bytes:
-            return candidate_fernet.decrypt(ciphertext)
+    if os.path.exists(KEY_ENVELOPE_PATH):
+        verified_dek = read_key_envelope(password)
     else:
-        candidate_fernet = None
-        if os.path.exists(KEY_ENVELOPE_PATH):
-            verified_dek = read_key_envelope(password)
-        else:
-            with open(SALT_PATH, 'rb') as salt_file:
-                salt = salt_file.read()
-            with open(DEK_PATH, 'rb') as wrapped_file:
-                wrapped_dek = wrapped_file.read()
-            if len(salt) != KEK_SALT_SIZE:
-                raise ValueError("Invalid vault salt")
-            verified_dek = unwrap_dek(wrapped_dek, derive_kek(password, salt))
-        if ACTIVE_DEK is None or not secrets.compare_digest(verified_dek, ACTIVE_DEK):
-            raise ValueError("Active DEK mismatch")
-        source_dek = ACTIVE_DEK
-        # A fresh data key means no ciphertext from before the migration can be
-        # swapped back into the v3 vault later.
-        dek = generate_dek()
+        with open(SALT_PATH, 'rb') as salt_file:
+            salt = salt_file.read()
+        with open(DEK_PATH, 'rb') as wrapped_file:
+            wrapped_dek = wrapped_file.read()
+        if len(salt) != KEK_SALT_SIZE:
+            raise ValueError("Invalid vault salt")
+        verified_dek = unwrap_dek(wrapped_dek, derive_kek(password, salt))
+    if ACTIVE_DEK is None or not secrets.compare_digest(verified_dek, ACTIVE_DEK):
+        raise ValueError("Active DEK mismatch")
+    source_dek = ACTIVE_DEK
+    # A fresh data key means no ciphertext from before the migration can be
+    # swapped back into the v3 vault later.
+    dek = generate_dek()
 
-        def decrypt_source(ciphertext: bytes, context: str) -> bytes:
-            if not ciphertext.startswith((b'\x02', b'\x03')):
-                raise ValueError(f"Expected AES-GCM ciphertext for {context}")
-            return vault_decrypt(ciphertext, source_dek, context=context)
+    def decrypt_source(ciphertext: bytes, context: str) -> bytes:
+        return vault_decrypt(ciphertext, source_dek, context=context)
 
     expected_contexts = {}
     media_ids = set()
@@ -2311,7 +2257,6 @@ def migrate_vault_to_v3(password: str, *, _fault_at: str | None = None, rekey: b
             atomic_write(KEY_ENVELOPE_PATH, new_envelope)
 
             ACTIVE_DEK = dek
-            ACTIVE_FERNET = None
             recover_interrupted_migration()
             clear_media_caches()
             refresh_vault_seal()
@@ -2332,7 +2277,7 @@ def rotate_data_key(password: str, *, _fault_at: str | None = None) -> int:
 
 
 def migrate_legacy_vault(password: str, *, _fault_at: str | None = None) -> int:
-    """Backward-compatible API name for the v1/v2-to-v3 migration."""
+    """Backward-compatible API name for the v2-to-v3 migration."""
     return migrate_vault_to_v3(password, _fault_at=_fault_at)
 
 
@@ -2436,11 +2381,9 @@ def read_payload(identifier: str, context: str) -> bytes:
     """Decrypt one stored payload with its context; raises on any failure."""
     with open(safe_vault_path(identifier), 'rb') as handle:
         ciphertext = handle.read()
-    if ACTIVE_DEK is not None:
-        return vault_decrypt(ciphertext, ACTIVE_DEK, fernet_fallback=ACTIVE_FERNET, context=context)
-    if ACTIVE_FERNET is not None:
-        return ACTIVE_FERNET.decrypt(ciphertext)
-    raise RuntimeError("Vault is locked")
+    if ACTIVE_DEK is None:
+        raise RuntimeError("Vault is locked")
+    return vault_decrypt(ciphertext, ACTIVE_DEK, context=context)
 
 
 def media_plaintext(item: dict) -> bytes:
@@ -2479,14 +2422,14 @@ def store_generated_thumbnail(item: dict, thumbnail: bytes):
 # ── Zero-knowledge vault service ───────────────────────────────────────────
 # Browsers derive keys and decrypt everything themselves. The server stores
 # and returns ciphertext only, and authenticates a client with a one-way token:
-#     material = Argon2id(password, salt)            (PBKDF2 for v1 vaults)
+#     material = Argon2id(password, salt)
 #     token    = SHA-256("CryptHaven-auth-v1:" || material)
 #     verifier = SHA-256(token)                      (stored in vault_auth.json)
 # Neither value lets the server unwrap the data key.
+# ("auth-v1" names this token scheme; it is unrelated to the v1 vault format.)
 AUTH_TOKEN_DOMAIN = b"CryptHaven-auth-v1:"
 AUTH_RECORD_VERSION = 1
 MAX_INDEX_BYTES = 64 * 1024 * 1024
-V1_PBKDF2_ITERATIONS = 100_000
 REWRITE_STATE = {"token": None, "started": 0.0, "touched": 0.0}
 REWRITE_IDLE_TIMEOUT_SECONDS = 600
 _HEADER_SCAN = {"generation": 0, "thread": None, "result": None}
@@ -2505,7 +2448,7 @@ def current_kdf_salt() -> bytes | None:
         if state == "v3":
             with open(KEY_ENVELOPE_PATH, 'r', encoding='utf-8') as handle:
                 return base64.b64decode(json.load(handle)["salt"], validate=True)
-        if state in {"v2", "v1"}:
+        if state == "v2":
             with open(SALT_PATH, 'rb') as handle:
                 return handle.read()
     except (OSError, ValueError, KeyError, TypeError):
@@ -2527,7 +2470,7 @@ def public_kdf_parameters() -> dict | None:
     if state == "v2":
         return {"kind": "argon2id", "salt": base64.b64encode(salt).decode('ascii'), "time_cost": ARGON2_TIME_COST,
                 "memory_cost": ARGON2_MEMORY_COST, "parallelism": ARGON2_PARALLELISM}
-    return {"kind": "pbkdf2-sha256", "salt": base64.b64encode(salt).decode('ascii'), "iterations": V1_PBKDF2_ITERATIONS}
+    return None
 
 
 def salt_fingerprint(salt: bytes) -> str:
@@ -3249,7 +3192,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
             return
 
         if path == '/api/vault/bootstrap':
-            if not self.client_is_loopback() or read_auth_record() is not None or vault_state() not in {'v1', 'v2', 'v3'}:
+            if not self.client_is_loopback() or read_auth_record() is not None or vault_state() not in {'v2', 'v3'}:
                 self.send_json({'success': False, 'error': 'Sign-in setup is only available on this computer, once.'}, status=403)
                 return
             try:
@@ -3271,7 +3214,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
                 token = ''
             if not token_matches_verifier(token):
                 self.record_failed_login(client_ip)
-                needs_setup = read_auth_record() is None and vault_state() in {'v1', 'v2', 'v3'}
+                needs_setup = read_auth_record() is None and vault_state() in {'v2', 'v3'}
                 self.send_json({'success': False, 'error': 'Open CryptHaven on this computer once to finish setup.' if needs_setup else 'Access denied',
                                 'needs_bootstrap': needs_setup}, status=401)
                 return
@@ -3330,7 +3273,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
         try:
             if path == '/api/vault/index' and self.command == 'PUT':
                 if vault_state() == 'v1':
-                    raise PermissionError('Migrate this legacy vault before making changes.')
+                    raise PermissionError(V1_UNSUPPORTED_MESSAGE)
                 expected = self.headers.get('If-Match', '')
                 if not expected or not secrets.compare_digest(expected, index_etag()):
                     self.send_json({'success': False, 'error': 'The library changed on another device.', 'conflict': True}, status=409)
@@ -3342,7 +3285,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
 
             if path.startswith('/api/vault/blob/') and self.command == 'PUT':
                 if vault_state() == 'v1':
-                    raise PermissionError('Migrate this legacy vault before making changes.')
+                    raise PermissionError(V1_UNSUPPORTED_MESSAGE)
                 identifier = self.route_id('/api/vault/blob/', path)
                 require_v3_ciphertext(self.body, "Payload")
                 require_part_capability(identifier)
@@ -3404,7 +3347,7 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
                     self.send_json({'success': False, 'error': 'Current password is incorrect.'}, status=403)
                     return
                 if vault_state() == 'v1':
-                    raise PermissionError('Migrate this legacy vault before changing its password.')
+                    raise PermissionError(V1_UNSUPPORTED_MESSAGE)
                 envelope_bytes = canonical_envelope_bytes(data.get('envelope'))
                 verifier = str(data.get('verifier', ''))
                 if not re.fullmatch(r"[0-9a-f]{64}", verifier):
@@ -3541,13 +3484,16 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
 
         if path == '/api/vault/public':
             state = vault_state()
-            self.send_json({
+            public = {
                 'state': state,
                 'kdf': public_kdf_parameters(),
-                'auth': 'ready' if read_auth_record() else ('setup' if state in {'v1', 'v2', 'v3'} else 'none'),
+                'auth': 'ready' if read_auth_record() else ('setup' if state in {'v2', 'v3'} else 'none'),
                 'local': self.client_is_loopback(),
                 'min_password_length': MIN_PASSWORD_LENGTH,
-            })
+            }
+            if state == 'v1':
+                public['unsupported'] = V1_UNSUPPORTED_MESSAGE
+            self.send_json(public)
             return
 
         if path == '/api/vault/bootstrap':
@@ -3562,9 +3508,6 @@ class VaultGalleryHandler(BaseHTTPRequestHandler):
             elif state == 'v2':
                 with open(DEK_PATH, 'rb') as handle:
                     material['wrapped_dek'] = base64.b64encode(handle.read()).decode('ascii')
-            elif state == 'v1':
-                with open(INDEX_PATH, 'rb') as handle:
-                    material['index'] = base64.b64encode(handle.read()).decode('ascii')
             else:
                 self.send_json({'error': 'No vault to set up'}, status=404)
                 return

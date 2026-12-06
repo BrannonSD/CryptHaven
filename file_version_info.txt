@@ -19,7 +19,7 @@ VSVersionInfo(
           StringStruct('FileVersion', '0.3.5-alpha'),
           StringStruct('InternalName', 'CryptHaven'),
           StringStruct('LegalCopyright', 'Copyright ADEPT Interactive'),
-          StringStruct('OriginalFilename', 'CryptHaven-v0.3.3-alpha.exe'),
+          StringStruct('OriginalFilename', 'CryptHaven-v0.3.5-alpha.exe'),
           StringStruct('ProductName', 'CryptHaven'),
           StringStruct('ProductVersion', '0.3.5-alpha')
         ]

@@ -615,7 +615,9 @@ body.locked .shell, body.locked .selbar, body.locked .uploads { display: none !i
 .tile img.loaded ~ .ph { visibility: hidden; }
 
 /* ── Video player ─────────────────────────────────────────────── */
-.player { position: absolute; inset: 0; display: grid; place-items: center; }
+/* One cell the size of the stage, as for photos: an auto row would grow to a
+   portrait video's full-width height and push it past the bottom of the screen. */
+.player { position: absolute; inset: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; }
 .player video { width: 100%; height: 100%; object-fit: contain; background: #000; }
 .player-big { position: absolute; width: 78px; height: 78px; border-radius: 50%; border: 0; display: grid; place-items: center; color: #fff; background: rgba(15, 18, 24, 0.62); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); transition: opacity 0.2s, transform 0.2s; z-index: 2; }
 .player-big .icon { width: 34px; height: 34px; margin-left: 4px; }
