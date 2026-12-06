@@ -342,6 +342,8 @@ def live_photos(s):
         assert not page.locator(".viewer .slide[data-active='true'] .media-box.live-playing").count(), "motion kept playing after release"
         assert page.locator(".viewer .vbar .title b").inner_text() == title, "press-and-hold navigated away"
         s.step(f"live photo: press-and-hold plays the motion{' with sound' if not playing['muted'] else ' (muted: autoplay policy)'}, release returns to the still")
+        # The hold may outlast the 2.8 s idle timer, which hides the controls; a mouse move wakes them, as it would for a person.
+        page.mouse.move(box["x"] + 40, box["y"] + 40)
         page.locator(".viewer .live-tag").click()
         expect(page.locator(".viewer .slide[data-active='true'] .media-box.live-playing")).to_have_count(1, timeout=3000)
         s.step("live photo: the LIVE badge replays the motion")
