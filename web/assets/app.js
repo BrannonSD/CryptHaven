@@ -1639,9 +1639,27 @@
       }).catch(() => { liveTag.hidden = true; });
     }
 
+    // A neighbouring photo is decoded ahead of time. When it becomes the current
+    // one, keep that image and add only what the current slide needs, instead
+    // of rebuilding it from the blurred preview (a visible flash on every swipe).
+    function promote(slide, f) {
+      if ((f.is_video && !f.is_live_photo) || (f.is_live_photo && !f.live_video_id)) return false;
+      const box = $('.media-box', slide);
+      if (!box || !$('img.full.loaded', slide)) return false;
+      slide.dataset.active = 'true';
+      aborter && aborter.abort();
+      aborter = null;
+      mediaCache.pinned.clear();
+      mediaCache.pinned.add(f.enc_id);
+      if (!f.enc_thumb_id) { const entry = mediaCache.get(f.enc_id); if (entry) queueThumbnail(f, entry.blob, 'image'); }
+      if (f.live_video_id) attachLive(slide, box, f, null);
+      return true;
+    }
+
     function fillSlide(slide, f, active) {
       if (!f) { clearSlide(slide); return; }
       if (slide.dataset.id === f.enc_id && slide.dataset.active === String(active)) return;
+      if (active && slide.dataset.id === f.enc_id && promote(slide, f)) return;
       clearSlide(slide);
       slide.dataset.id = f.enc_id;
       slide.dataset.active = String(active);
@@ -1652,7 +1670,8 @@
       if (f.enc_thumb_id) {
         thumbUrl(f).then((url) => {
           if (!url || slide.dataset.id !== f.enc_id) return;
-          if (isVideo && !active) box.append(h('img', { class: 'full loaded', src: url, alt: '', draggable: 'false' }));
+          // A video shows its still frame until the player replaces it (no black flash).
+          if (isVideo) { if (!slide.player) box.append(h('img', { class: 'full loaded', src: url, alt: '', draggable: 'false' })); }
           else if (legacyLive) { box.prepend(h('img', { class: 'full loaded', src: url, alt: f.name, draggable: 'false' })); slide.classList.add('ready'); if (active) attachLive(slide, box, f, url); }
           else if (!isVideo) box.append(h('img', { class: 'preview', src: url, alt: '', draggable: 'false' }));
         }).catch(() => {});
@@ -1990,6 +2009,7 @@
     let panel = null, list, totalBar, title, queue = [], active = 0, done = 0, failed = 0, totalBytes = 0, sentBytes = 0;
     const CONCURRENCY = 2;
     const additions = [];
+    const flushWaiters = [];
     let flushTimer = null;
 
     function ensurePanel() {
@@ -2132,16 +2152,23 @@
       }
     }
 
+    // Uploads that finish close together are added to the index in one commit.
+    // Every caller waits for the commit that carries its items; restarting the
+    // timer must not drop an earlier caller's promise (it left a row at 97%).
     function flush() {
       clearTimeout(flushTimer);
       return new Promise((resolve, reject) => {
+        flushWaiters.push({ resolve, reject });
         flushTimer = setTimeout(async () => {
           const batch = additions.splice(0);
-          if (!batch.length) { resolve(); return; }
-          try { await commitIndex((ix) => { ix.push(...batch); }); resolve(); }
-          catch (e) {
+          const waiters = flushWaiters.splice(0);
+          if (!batch.length) { waiters.forEach((w) => w.resolve()); return; }
+          try {
+            await commitIndex((ix) => { ix.push(...batch); });
+            waiters.forEach((w) => w.resolve());
+          } catch (e) {
             req('/api/vault/delete', { method: 'POST', json: { ids: batch.flatMap((b) => [b.enc_id, b.enc_thumb_id].filter(Boolean)) } }).catch(() => {});
-            reject(e);
+            waiters.forEach((w) => w.reject(e));
           }
         }, 250);
       });
