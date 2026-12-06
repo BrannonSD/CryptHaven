@@ -100,9 +100,9 @@ class Session:
         print(f"  [{self.name}] {label}", flush=True)
 
 
-def synthetic_jpeg():
+def synthetic_jpeg(background=(30, 120, 200), size=(900, 600)):
     from PIL import Image, ImageDraw
-    image = Image.new("RGB", (900, 600), (30, 120, 200))
+    image = Image.new("RGB", size, background)
     ImageDraw.Draw(image).ellipse((300, 150, 600, 450), fill=(250, 200, 40))
     buffer = io.BytesIO()
     image.save(buffer, "JPEG", quality=88)
@@ -191,6 +191,14 @@ def viewer(s, mobile):
     s.step(f"viewer opened on '{title}'")
     page.wait_for_timeout(400)
     s.shot("06-viewer")
+    # The next photo is decoded ahead of time. Moving to it must keep that image,
+    # not rebuild it from the blurred preview (a visible blurry flash).
+    page.wait_for_function("""() => {
+        const next = [...document.querySelectorAll('.viewer .slide')].find((n) => n.dataset.active === 'false' && /translateX\\([1-9]/.test(n.style.transform));
+        const img = next && next.querySelector('img.full.loaded');
+        if (img) img.dataset.e2eKept = '1';
+        return Boolean(img);
+    }""", timeout=15000)
     if mobile:
         box = page.locator(".viewer .stage").bounding_box()
         y = box["y"] + box["height"] / 2
@@ -203,7 +211,9 @@ def viewer(s, mobile):
     page.wait_for_timeout(600)
     title2 = page.locator(".viewer .vbar .title b").inner_text()
     assert title2 != title, "next item did not open"
-    s.step(f"next item via {'swipe' if mobile else 'arrow key'}: '{title2}'")
+    kept = page.evaluate("""() => { const i = document.querySelector('.viewer .slide[data-active="true"] img.full'); return Boolean(i && i.dataset.e2eKept && i.classList.contains('loaded')); }""")
+    assert kept, "the next photo was rebuilt from the blurred preview instead of keeping its decoded image"
+    s.step(f"next item via {'swipe' if mobile else 'arrow key'}: '{title2}', shown at once from the decoded image")
     star = page.locator(".viewer .vbar button[aria-label='Favorite']")
     before = star.get_attribute("aria-pressed")
     star.click()
@@ -390,6 +400,42 @@ def selection_and_mutations(s, base):
     s.shot("11-upload")
     expect(page.locator(".count[data-count='__ALL__']")).not_to_have_text(str(before), timeout=10000)
     s.step("uploaded and encrypted a new photo")
+    # Several at once: uploads run two at a time and finish within moments of
+    # each other, so their index commits are batched. Every row must finish.
+    expect(page.locator(".uploads")).to_have_count(0, timeout=10000)
+    before = int(re.sub(r"\D", "", page.locator(".count[data-count='__ALL__']").inner_text()) or 0)
+    batch = []
+    for i, color in enumerate([(200, 60, 60), (60, 160, 90), (120, 80, 200), (220, 150, 40)]):
+        batch.append(os.path.join(s.out, f"e2e-batch-{i}.jpg"))
+        with open(batch[-1], "wb") as handle:
+            handle.write(synthetic_jpeg(color))
+    batch.append(os.path.join(s.out, "e2e-tall.jpg"))
+    with open(batch[-1], "wb") as handle:
+        handle.write(synthetic_jpeg((40, 40, 60), size=(600, 1800)))
+    page.set_input_files("#file-input", batch)
+    expect(page.locator(".uploads li")).to_have_count(len(batch))
+    expect(page.locator(".uploads li.done")).to_have_count(len(batch), timeout=30000)
+    expect(page.locator(".uploads header b")).to_have_text(f"{len(batch)} uploads complete")
+    expected = r"[^\d]?".join(str(before + len(batch)))   # the count is shown with digit grouping (1,555)
+    expect(page.locator(".count[data-count='__ALL__']")).to_have_text(re.compile(rf"^\s*{expected}\s*$"), timeout=10000)
+    s.step(f"uploaded {len(batch)} photos at once: every row finished")
+    # A tall photo fits the screen in the viewer instead of overflowing it.
+    search_for(page, "e2e-tall")
+    page.locator(PHOTO_TILE).first.click()
+    expect(page.locator(".viewer .slide[data-active='true'] img.full.loaded")).to_be_visible(timeout=15000)
+    page.wait_for_timeout(400)
+    fit = page.evaluate("""() => {
+        const s = document.querySelector('.viewer .slide[data-active="true"]').getBoundingClientRect();
+        const i = document.querySelector('.viewer .slide[data-active="true"] img.full').getBoundingClientRect();
+        return { slide: [s.top, s.bottom, s.height], img: [i.top, i.bottom, i.height] };
+    }""")
+    s.shot("11b-tall-photo")
+    (s_top, s_bottom, s_height), (i_top, i_bottom, i_height) = fit["slide"], fit["img"]
+    assert i_top >= s_top - 1 and i_bottom <= s_bottom + 1 and i_height >= s_height - 2, f"tall photo does not fit the viewer: {fit}"
+    s.step(f"tall photo fits the viewer ({i_height:.0f}px of {s_height:.0f}px)")
+    page.keyboard.press("Escape")
+    expect(page.locator(".viewer")).to_have_count(0)
+    clear_search(page)
     pair = live_upload_pair(s.out)
     if pair:
         expect(page.locator(".uploads")).to_have_count(0, timeout=10000)

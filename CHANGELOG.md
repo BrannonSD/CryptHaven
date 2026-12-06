@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **Uploads no longer stall at 97%.** Uploads run two at a time. When two finished within a quarter of a second, one row waited forever, though its file had been saved. Every row now finishes.
+- **Tall photos fit the viewer.** A portrait photo on a landscape screen overflowed it, so only the top part showed.
+- **No blurry flash when moving between photos.** The next photo is decoded ahead of time. Moving to it now keeps that image instead of rebuilding it from the blurred preview. A video keeps its still frame until the player is ready.
+- **Tests.** The browser test uploads five photos at once, checks that a tall photo fits, and checks that the next photo is shown from its decoded image.
+
 ## v0.3.4-alpha - 2026-12-03
 
 ### Remote access through Cloudflare Tunnel + Access

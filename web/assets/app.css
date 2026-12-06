@@ -487,7 +487,9 @@ dialog.dlg::backdrop { background: rgba(3, 6, 12, 0.62); backdrop-filter: blur(4
 .viewer .stage { position: relative; overflow: hidden; min-width: 0; }
 .viewer .track { position: absolute; inset: 0; will-change: transform; }
 .viewer .slide { position: absolute; inset: 0; display: grid; place-items: center; overflow: hidden; }
-.viewer .slide .media-box { position: absolute; inset: 0; display: grid; place-items: center; transform-origin: 0 0; will-change: transform; }
+/* One cell exactly the size of the stage, so max-height: 100% on the photo has
+   a definite height to resolve against (an auto row grows to fit a tall photo). */
+.viewer .slide .media-box { position: absolute; inset: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; transform-origin: 0 0; will-change: transform; }
 .viewer .slide img, .viewer .slide video { max-width: 100%; max-height: 100%; object-fit: contain; user-select: none; -webkit-user-drag: none; }
 .viewer .slide .preview { position: absolute; filter: blur(14px) saturate(1.1); transform: scale(1.02); opacity: 0.85; transition: opacity 0.3s; }
 .viewer .slide .full { position: relative; opacity: 0; transition: opacity 0.25s; }
