@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.6-alpha - 2026-12-19
+
+### Gallery and viewer
+
+- Tap anywhere on a thumbnail to open it on a phone. Long-press or use Select to choose items. Desktop hover selection still works.
+- Zoomed photos retain fine detail at fractional display scales. Double-click or double-tap a large photo for a pixel-for-pixel view. Repeat to fit.
+- Pinch zoom follows both fingers. Lift one finger and keep dragging to pan.
+- Tap to restore hidden viewer controls. Closing a photo cancels pending slide changes.
+- Selection actions fit on narrow phones, and screen readers can identify icon-only actions.
+
+The vault format is unchanged from v0.3.5-alpha.
+
 ## v0.3.5-alpha - 2026-12-06
 
 ### Large files

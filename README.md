@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/BrannonSD/CryptHaven/releases"><img alt="Version" src="https://img.shields.io/badge/version-v0.3.5--alpha-2f81f7?style=flat-square"></a>
+  <a href="https://github.com/BrannonSD/CryptHaven/releases"><img alt="Version" src="https://img.shields.io/badge/version-v0.3.6--alpha-2f81f7?style=flat-square"></a>
   <img alt="Windows" src="https://img.shields.io/badge/host-Windows%2010%2F11-0078d4?style=flat-square">
   <img alt="Zero-knowledge" src="https://img.shields.io/badge/server-zero--knowledge-16a34a?style=flat-square">
   <img alt="AES-256-GCM" src="https://img.shields.io/badge/at%20rest-AES--256--GCM-16a34a?style=flat-square">
@@ -134,7 +134,7 @@ See [SECURITY.md](SECURITY.md) and [docs/TRANSPORT_SECURITY.md](docs/TRANSPORT_S
 
 ### Windows app
 
-1. Download `CryptHaven-v0.3.5-alpha.exe` from [Releases](https://github.com/BrannonSD/CryptHaven/releases). You can also build it yourself, as described below.
+1. Download `CryptHaven-v0.3.6-alpha.exe` from [Releases](https://github.com/BrannonSD/CryptHaven/releases). You can also build it yourself, as described below.
 2. Run it. In the launcher, pick **New vault…** and choose an empty folder, or **Open folder…** for an existing vault. Recent vaults are listed with their status. Files already in a folder are never encrypted or imported; add photos by uploading them in the gallery.
 3. Your browser opens `https://127.0.0.1:8443`. Accept the self-signed certificate warning, or install and trust the certificate first.
 4. Choose a strong password. **It cannot be recovered.** CryptHaven has no reset mechanism by design.

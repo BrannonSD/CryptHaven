@@ -1238,6 +1238,7 @@
   function setSelecting(on) {
     S.selecting = on;
     document.body.classList.toggle('selecting', on);
+    $('#selbar').inert = !on;
     $('#select-btn').setAttribute('aria-pressed', String(on));
     if (!on) { S.selected.clear(); S.anchor = null; $$('.tile[aria-selected="true"]', content).forEach((t) => t.setAttribute('aria-selected', 'false')); }
     updateSelection();
@@ -1481,6 +1482,7 @@
     let gesture = null;
     let idleTimer = null;
     let lastTap = 0;
+    let slideTimer = null;
     let aborter = null;
 
     function build() {
@@ -1531,7 +1533,8 @@
       document.addEventListener('keydown', (e) => {
         if (root && root.isConnected && !document.querySelector('dialog[open]')) onKey(e);
       });
-      root.addEventListener('mousemove', wake);
+      // A touch tap can also synthesize a mousemove, undoing the tap's toggle.
+      root.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse') wake(); });
       root.addEventListener('contextmenu', (e) => { if (!S.session.allow_downloads || (slides[1].live && e.target.closest('.media-box'))) e.preventDefault(); });
       root.addEventListener('dragstart', (e) => e.preventDefault());
       window.addEventListener('resize', () => { if (root?.isConnected) { layout(); resetZoom(); } });
@@ -1559,6 +1562,7 @@
 
     function close(fromHistory = false) {
       if (!root?.isConnected) return;
+      resetGestures();
       aborter && aborter.abort();
       slides.forEach(clearSlide);
       mediaCache.pinned.clear();
@@ -1836,7 +1840,18 @@
       });
     }
 
+    function resetGestures() {
+      clearTimeout(slideTimer);
+      slideTimer = null;
+      clearTimeout(gesture?.holdTimer);
+      pointers.clear();
+      gesture = null;
+      lastTap = 0;
+      root.style.background = '';
+    }
+
     function loadAll() {
+      resetGestures();
       const f = current();
       if (!f) { close(); return; }
       fillSlide(slides[1], f, true);
@@ -1898,10 +1913,11 @@
     }
 
     function go(step, animate = true) {
+      if (slideTimer !== null) return;
       const next = index + step;
       if (next < 0 || next >= S.visible.length) { layout(0, true); return; }
       const w = width();
-      if (animate) { layout(-step * w, true); setTimeout(() => commit(step), 230); } else commit(step);
+      if (animate) { layout(-step * w, true); slideTimer = setTimeout(() => commit(step), 230); } else commit(step);
     }
     function commit(step) {
       index += step;
@@ -1994,8 +2010,15 @@
           }
         }
         else if (pointers.size === 2) {
+          clearTimeout(gesture.holdTimer);
+          if (gesture.type === 'live-hold') slides[1].live?.stop();
+          if (gesture.type === 'swipe' || gesture.type === 'dismiss') {
+            root.style.background = '';
+            layout();
+          }
           const [a, b] = [...pointers.values()];
-          gesture = { type: 'pinch', d0: Math.hypot(a.x - b.x, a.y - b.y), s0: zoom.s };
+          gesture = { type: 'pinch', d0: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), s0: zoom.s,
+            x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
         }
       });
       stage.addEventListener('pointermove', (e) => {
@@ -2003,7 +2026,12 @@
         pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (gesture.type === 'pinch' && pointers.size >= 2) {
           const [a, b] = [...pointers.values()];
-          zoomAt((gesture.s0 * Math.hypot(a.x - b.x, a.y - b.y)) / gesture.d0, (a.x + b.x) / 2, (a.y + b.y) / 2);
+          const x = (a.x + b.x) / 2, y = (a.y + b.y) / 2;
+          zoom.x += x - gesture.x;
+          zoom.y += y - gesture.y;
+          gesture.x = x;
+          gesture.y = y;
+          zoomAt((gesture.s0 * Math.hypot(a.x - b.x, a.y - b.y)) / gesture.d0, x, y);
           return;
         }
         const dx = e.clientX - gesture.x0, dy = e.clientY - gesture.y0;
@@ -2027,11 +2055,23 @@
         pointers.delete(e.pointerId);
         if (!gesture) return;
         const g = gesture;
-        if (g.type === 'pinch') { if (pointers.size === 0) { gesture = null; applyZoom(true); } return; }
+        if (g.type === 'pinch') {
+          if (!pointers.size) { gesture = null; applyZoom(true); }
+          else if (pointers.size === 1 && zoom.s > 1) {
+            const [p] = pointers.values();
+            gesture = { type: 'pan', x0: p.x, y0: p.y, zx: zoom.x, zy: zoom.y };
+          }
+          return;
+        }
         if (pointers.size) return;
         gesture = null;
         clearTimeout(g.holdTimer);
         if (g.type === 'live-hold') { slides[1].live && slides[1].live.stop(); return; }
+        if (e.type === 'pointercancel') {
+          root.style.background = '';
+          layout(0, true);
+          return;
+        }
         const dx = e.clientX - g.x0, dy = e.clientY - g.y0, dt = performance.now() - g.t0;
         if (g.type === 'swipe') {
           const fast = Math.abs(dx) / dt > 0.5;
@@ -2050,7 +2090,7 @@
           lastTap = double ? 0 : now;
           if (e.pointerType === 'mouse') { player.toggle(); if (double) player.fullscreen(); }
           else if (double) player.doubleTap(e.clientX);
-          else setTimeout(() => { if (lastTap === now) { root.classList.toggle('idle'); if (player.video.paused) root.classList.remove('idle'); } }, 300);
+          else toggleControlsAfterTap(now, player);
         } else if (!g.type) {
           const now = performance.now();
           if (now - lastTap < 300) {
@@ -2064,12 +2104,21 @@
             }
           } else {
             lastTap = now;
-            if (e.pointerType !== 'mouse') setTimeout(() => { if (lastTap === now) root.classList.toggle('idle'); }, 300);
+            if (e.pointerType !== 'mouse') toggleControlsAfterTap(now);
           }
         }
       };
       stage.addEventListener('pointerup', end);
       stage.addEventListener('pointercancel', end);
+    }
+
+    function toggleControlsAfterTap(now, player) {
+      const hidden = root.classList.contains('idle');
+      setTimeout(() => {
+        if (lastTap !== now) return;
+        if (hidden || player?.video.paused) wake();
+        else root.classList.add('idle');
+      }, 300);
     }
 
     function wake() {

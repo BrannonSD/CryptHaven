@@ -187,7 +187,27 @@ def viewer(s, mobile):
     page = s.page
     page.locator(".chip[data-type='photos']").click()
     page.wait_for_timeout(300)
-    page.locator(PHOTO_TILE).nth(2).click()
+    tile = page.locator(PHOTO_TILE).nth(2)
+    if mobile:
+        # Real touch events exercise WebKit's synthetic hover and the otherwise
+        # invisible selection hit target in the top-left corner of a tile.
+        tile.tap()
+        expect(page.locator(".viewer")).to_be_visible()
+        expect(tile.locator(".tick")).to_have_css("opacity", "0")
+        page.locator(".viewer button[aria-label='Close viewer']").tap()
+        expect(page.locator(".viewer")).to_have_count(0)
+        page.locator("#select-btn").tap()
+        tile.tap()
+        expect(page.locator("#sel-count")).to_have_text("1 selected")
+        assert page.locator("#selbar").evaluate("e => e.scrollWidth <= e.clientWidth")
+        page.locator("#sel-cancel").tap()
+        tile.tap(position={"x": 19, "y": 19})
+    else:
+        tile.hover()
+        tile.locator(".tick").click()
+        expect(page.locator("#sel-count")).to_have_text("1 selected")
+        page.click("#sel-cancel")
+        tile.click()
     expect(page.locator(".viewer")).to_be_visible()
     expect(page.locator(".viewer .slide[data-active='true'] img.full.loaded")).to_be_visible(timeout=15000)
     title = page.locator(".viewer .vbar .title b").inner_text()
@@ -205,6 +225,11 @@ def viewer(s, mobile):
     if mobile:
         box = page.locator(".viewer .stage").bounding_box()
         y = box["y"] + box["height"] / 2
+        expect(page.locator(".viewer.idle")).to_have_count(1, timeout=5000)
+        page.touchscreen.tap(box["x"] + box["width"] / 2, y)
+        page.wait_for_timeout(500)
+        expect(page.locator(".viewer.idle")).to_have_count(0)
+        s.step("one tap opens a photo anywhere on its tile, selection is explicit, tap restores controls")
         page.mouse.move(box["x"] + box["width"] * 0.8, y)
         page.mouse.down()
         page.mouse.move(box["x"] + box["width"] * 0.2, y, steps=8)
