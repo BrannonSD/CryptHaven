@@ -98,7 +98,7 @@ phone ──TLS 1.3──▶ Cloudflare edge ──Access login──▶ tunnel 
    End the ingress with a catch-all `http_status:404` rule. Then add a proxied CNAME from the hostname to `<tunnel-id>.cfargotunnel.com`.
 3. **Save the tunnel token** in a file. Then run `init` from a CryptHaven checkout:
    ```powershell
-   pwsh tools\remote_vault.ps1 init -Server <CryptHaven-v0.3.5-alpha.exe> -Hostname <hostname> -TokenFile <token file> -Vault <default vault>
+   pwsh tools\remote_vault.ps1 init -Server <CryptHaven-v0.3.6-alpha.exe> -Hostname <hostname> -TokenFile <token file> -Vault <default vault>
    ```
    `init` sets up `%LOCALAPPDATA%\CryptHaven\remote` with:
    - a copy of the EXE and its SHA-256;

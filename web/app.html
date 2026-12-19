@@ -108,7 +108,7 @@
       <button class="icon-btn" id="sort-btn" aria-label="Sort" aria-haspopup="menu" title="Sort"><svg class="icon"><use href="#i-sort"/></svg></button>
       <button class="icon-btn" id="select-btn" aria-label="Select items" aria-pressed="false" title="Select (S)"><svg class="icon"><use href="#i-select"/></svg></button>
       <span class="toolbar-sep hide-sm"></span>
-      <button class="btn primary" id="upload-btn"><svg class="icon sm"><use href="#i-upload"/></svg><span class="hide-sm">Upload</span></button>
+      <button class="btn primary" id="upload-btn" aria-label="Upload"><svg class="icon sm"><use href="#i-upload"/></svg><span class="hide-sm">Upload</span></button>
       <input type="file" id="file-input" multiple accept="image/*,video/*,.heic,.heif,.mov" hidden>
     </header>
 
@@ -123,7 +123,7 @@
 
     <section class="content" id="content" tabindex="-1" aria-live="polite"></section>
 
-    <div class="selbar" id="selbar" role="toolbar" aria-label="Selection">
+    <div class="selbar" id="selbar" role="toolbar" aria-label="Selection" inert>
       <button class="icon-btn" id="sel-cancel" aria-label="Cancel selection" title="Cancel (Esc)"><svg class="icon"><use href="#i-x"/></svg></button>
       <span class="count" id="sel-count">0 selected</span>
       <span class="sep"></span>

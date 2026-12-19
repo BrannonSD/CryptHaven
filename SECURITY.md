@@ -4,7 +4,8 @@
 
 | Version | Supported |
 |---------|-----------|
-| v0.3.5  | ✅ Active |
+| v0.3.6  | ✅ Active |
+| v0.3.5  | Previous release |
 | < v0.3.5 | ❌ Withdrawn. Earlier releases are no longer published; v0.1.x and v0.2.x can erase a current vault's index |
 
 ## Security model (v0.3.3+)
