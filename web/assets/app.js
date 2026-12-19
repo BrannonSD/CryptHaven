@@ -1538,6 +1538,7 @@
     }
 
     const current = () => S.visible[index];
+    const hasStill = (f) => f.is_live_photo ? Boolean(f.live_video_id) : !f.is_video;
     const width = () => stage.clientWidth;
 
     function open(i) {
@@ -1730,7 +1731,7 @@
     // one, keep that image and add only what the current slide needs, instead
     // of rebuilding it from the blurred preview (a visible flash on every swipe).
     function promote(slide, f) {
-      if ((f.is_video && !f.is_live_photo) || (f.is_live_photo && !f.live_video_id)) return false;
+      if (!hasStill(f)) return false;
       const box = $('.media-box', slide);
       if (!box || !$('img.full.loaded', slide)) return false;
       slide.dataset.active = 'true';
@@ -1800,7 +1801,7 @@
         }
         const img = h('img', { class: 'full', alt: f.name, draggable: 'false', decoding: 'async' });
         img.addEventListener('load', () => {
-          img.classList.add('loaded'); slide.classList.add('ready'); layout();
+          img.classList.add('loaded'); slide.classList.add('ready'); layout(); applyZoom(false);
           if (!f.enc_thumb_id) queueThumbnail(f, entry.blob, 'image');
           if (f.live_video_id) attachLive(slide, box, f, null);
         });
@@ -1813,7 +1814,7 @@
               if (!url || slide.dataset.id !== f.enc_id) return;
               const still = h('img', { class: 'full loaded', src: url, alt: f.name, draggable: 'false' });
               box.prepend(still);
-              box.append(h('div', { class: 'viewer-note', text: heic ? 'Preview — HEIC shows in full quality in Safari' : 'Preview' }));
+              slide.append(h('div', { class: 'viewer-note', text: heic ? 'Preview — HEIC shows in full quality in Safari' : 'Preview' }));
               slide.classList.add('ready');
               layout();
               attachLive(slide, box, f, null);
@@ -1836,13 +1837,13 @@
     }
 
     function loadAll() {
-      resetZoom();
       const f = current();
       if (!f) { close(); return; }
       fillSlide(slides[1], f, true);
       fillSlide(slides[0], S.visible[index - 1], false);
       fillSlide(slides[2], S.visible[index + 1], false);
       for (const s of slides) s.dataset.active = String(s === slides[1]);
+      resetZoom();
       layout();
       refreshChrome();
     }
@@ -1867,7 +1868,7 @@
       prevBtn.disabled = index <= 0;
       nextBtn.disabled = index >= S.visible.length - 1;
       liveTag.hidden = !f.is_live_photo;
-      zoomPill.hidden = Boolean((f.is_video && !f.is_live_photo) || (f.is_live_photo && !f.live_video_id));
+      zoomPill.hidden = !hasStill(f);
       if (!infoPanel.hidden) drawInfo(f);
     }
 
@@ -1923,13 +1924,16 @@
     }
 
     function mediaRect() {
-      const el = $('.full', slides[1]);
+      const f = current();
+      if (!f || !hasStill(f)) return null;
+      const el = $('img.full.loaded', slides[1]);
       if (!el) return null;
-      const w = el.naturalWidth || el.videoWidth, ht = el.naturalHeight || el.videoHeight;
+      const w = el.naturalWidth, ht = el.naturalHeight;
       if (!w || !ht) return null;
       const sw = stage.clientWidth, sh = stage.clientHeight;
+      if (!sw || !sh) return null;
       const k = Math.min(sw / w, sh / ht, 1);
-      return { w: w * k, h: ht * k, sw, sh, native: 1 / k };
+      return { w: w * k, h: ht * k, sw, sh, native: 1 / k, width: w, height: ht };
     }
     function applyZoom(animate) {
       const box = $('.media-box', slides[1]);
@@ -1941,13 +1945,25 @@
         zoom.x = Math.min(cx + maxX, Math.max(cx - maxX, zoom.x));
         zoom.y = Math.min(cy + maxY, Math.max(cy - maxY, zoom.y));
       } else if (zoom.s <= 1) { zoom = { s: 1, x: 0, y: 0 }; }
-      box.style.transition = animate ? 'transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1)' : 'none';
-      box.style.transform = `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})`;
+      if (r) {
+        // Start at the original's integer dimensions. Scaling a fitted layer
+        // magnifies rounding errors, especially at fractional display scales.
+        const dpr = window.devicePixelRatio || 1;
+        const snap = (v) => Math.round(v * dpr) / dpr;
+        const x = zoom.x + (r.sw - r.w) * zoom.s / 2;
+        const y = zoom.y + (r.sh - r.h) * zoom.s / 2;
+        box.classList.add('photo');
+        box.classList.toggle('animate-zoom', animate);
+        box.style.width = `${r.width}px`;
+        box.style.height = `${r.height}px`;
+        box.style.transform = `translate(${snap(x)}px, ${snap(y)}px) scale(${zoom.s / r.native})`;
+      }
       zoomOut.textContent = `${Math.round(zoom.s * 100)}%`;
     }
     function zoomAt(scale, px, py, animate = false) {
       const r = mediaRect();
-      const max = r ? Math.max(4, r.native * 2) : 4;
+      if (!r) return;
+      const max = Math.max(4, r.native * 2);
       const s = Math.max(1, Math.min(max, scale));
       const rect = stage.getBoundingClientRect();
       const x = px - rect.left, y = py - rect.top;
@@ -1963,8 +1979,6 @@
       stage.addEventListener('wheel', (e) => {
         if (e.target.closest('.vbar, .zoom-pill')) return;
         e.preventDefault();
-        const f = current();
-        if (f && ((f.is_video && !f.is_live_photo) || (f.is_live_photo && !f.live_video_id))) return;
         zoomAt(zoom.s * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0022)), e.clientX, e.clientY);
       }, { passive: false });
       stage.addEventListener('pointerdown', (e) => {
@@ -2041,8 +2055,13 @@
           const now = performance.now();
           if (now - lastTap < 300) {
             lastTap = 0;
-            const f = current();
-            if (f && (!f.is_video || f.live_video_id) && !(f.is_live_photo && !f.live_video_id)) { if (zoom.s > 1) resetZoom(true); else zoomAt(2.5, e.clientX, e.clientY, true); }
+            const r = mediaRect();
+            if (zoom.s > 1) resetZoom(true);
+            else if (r) {
+              // Show one image pixel per device pixel when that gives a useful jump.
+              const actual = r.native / (window.devicePixelRatio || 1);
+              zoomAt(actual >= 2 ? actual : 2.5, e.clientX, e.clientY, true);
+            }
           } else {
             lastTap = now;
             if (e.pointerType !== 'mouse') setTimeout(() => { if (lastTap === now) root.classList.toggle('idle'); }, 300);
