@@ -79,7 +79,7 @@ Read the full design and its limits in **[docs/ZERO_KNOWLEDGE.md](docs/ZERO_KNOW
 | | |
 |---|---|
 | **Timeline grid** | Month headers, adjustable tile size, instant search, and filters for Photos, Videos and Live Photos. Thumbnails decrypt in view order, so the screen you are looking at fills first. |
-| **Viewer** | Swipe or use the arrow keys, pinch or scroll to zoom, double-tap to zoom in, swipe down to close, and a details panel. EXIF orientation is honoured. |
+| **Viewer** | Swipe or use the arrow keys to browse. Pinch or scroll to zoom. Double-click or double-tap for pixel-level detail on large photos, then repeat to fit. Swipe down to close. Includes a details panel and honours EXIF orientation. |
 | **Live Photos** | Upload the still and its `.MOV` together (as an iPhone exports them, e.g. `IMG_0042.HEIC` + `IMG_0042.MOV`) and they are paired into one Live Photo. Downloading one gives you both files. |
 | **Video** | A custom player with seek-by-drag, buffered range, volume, 0.5×–2× speed, loop, picture-in-picture and full screen. Double-tap either side seeks 10 s on touch screens. |
 | **Folders** | Nested folders with rename, move and delete (keep or remove the contents). The current folder expands in the sidebar, and subfolder chips sit above the grid. |

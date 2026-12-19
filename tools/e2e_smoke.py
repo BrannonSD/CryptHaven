@@ -577,6 +577,52 @@ def large_files(s):
     s.step("deleted both large videos: no part files left")
 
 
+def photo_detail(s):
+    """Check actual screen pixels after zooming, not just the zoom readout."""
+    from PIL import Image, ImageDraw
+    page = s.page
+    path = os.path.join(s.out, "e2e-detail.png")
+    photo = Image.new("L", (3024, 4032), 128)
+    draw = ImageDraw.Draw(photo)
+    for x in range(1100, 1900):
+        draw.line((x, 1600, x, 2400), fill=255 if x % 4 < 2 else 0)
+    photo.save(path)
+    expect(page.locator(".uploads")).to_have_count(0, timeout=10000)
+    page.set_input_files("#file-input", path)
+    expect(page.locator(".uploads li.done")).to_have_count(1, timeout=30000)
+    search_for(page, "e2e-detail")
+    page.locator(PHOTO_TILE).first.click()
+    img = page.locator(".viewer .slide[data-active='true'] img.full.loaded")
+    expect(img).to_be_visible(timeout=15000)
+    fit = img.bounding_box()
+    cx, cy = fit["x"] + fit["width"] / 2, fit["y"] + fit["height"] / 2
+    page.mouse.dblclick(cx, cy)
+    page.wait_for_timeout(350)
+    dpr = page.evaluate("devicePixelRatio")
+    zoomed = img.bounding_box()
+    assert abs(zoomed["width"] * dpr - photo.width) < 1, "expected native zoom"
+    page.mouse.down()
+    page.mouse.move(cx + 31, cy, steps=4)
+    page.mouse.up()
+    page.wait_for_timeout(350)
+    box = img.bounding_box()
+    assert abs(box["x"] - zoomed["x"] - 31) < 1, "photo did not pan with the pointer"
+    with Image.open(s.shot("11d-detail")) as shot:
+        x, y = round(cx * dpr), round(cy * dpr)
+        strip = shot.crop((x, y, x + 100, y + 1)).convert("L")
+        start = x - round(box["x"] * dpr)
+        expected = photo.crop((start, 2016, start + 100, 2017))
+        error = sum(abs(a - b) for a, b in zip(strip.tobytes(), expected.tobytes())) / strip.width
+        assert error < 5, f"lost fine detail at native zoom (mean pixel error {error:.1f})"
+    page.keyboard.press("0")
+    page.wait_for_timeout(350)
+    assert abs(img.bounding_box()["width"] - fit["width"]) < 1
+    page.keyboard.press("Escape")
+    expect(page.locator(".viewer")).to_have_count(0)
+    clear_search(page)
+    s.step(f"native zoom and pan preserved fine lines (mean pixel error {error:.1f}/255), reset to fit")
+
+
 def selection_and_mutations(s, base):
     page = s.page
     page.click("#select-btn")
@@ -810,6 +856,7 @@ def run(browser_name, base, password, out, mutations):
             live_photos(s)
             if mutations:
                 selection_and_mutations(s, base)
+                photo_detail(s)
                 large_files_phone(s) if mobile else large_files(s)
             settings(s, run_duplicates=not mobile)
             lock(s)
